@@ -9,13 +9,11 @@ docs/
 ├── personal/
 │   ├── 001-projects/
 │   │   └── 001-salary-management/
-│   │       └── docs/
-│   │           ├── README.md      # project overview
-│   │           ├── product/       # requirements, user stories, task plan
-│   │           ├── design/        # high-level design, low-level design, API, decisions
-│   │           ├── operations/    # deployment, performance, quality
-│   │           ├── assets/        # screenshots
-│   │           └── scripts/       # QA and performance scripts
+│   │       └── docs/              # README, requirements, design, API, decisions,
+│   │                              # deployment, performance, quality, task plan
+│   │           ├── qa/            # browser check scripts
+│   │           ├── performance/   # SQL and EXPLAIN results
+│   │           └── screenshots/
 │   └── 002-itr/
 │       └── 001-itr-2026/          # iteration notes, one file per topic
 └── work/
