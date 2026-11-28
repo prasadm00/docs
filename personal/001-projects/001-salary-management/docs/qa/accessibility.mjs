@@ -1,5 +1,5 @@
 // Runs the axe accessibility checker, including colour contrast, on each page in a real browser.
-// See scripts/qa/README.md. Exits with an error if any page has a problem.
+// See docs/qa/README.md. Exits with an error if any page has a problem.
 import { createRequire } from 'node:module';
 import { chromium } from 'playwright-core';
 

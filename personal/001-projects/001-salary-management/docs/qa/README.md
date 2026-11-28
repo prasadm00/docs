@@ -6,7 +6,7 @@ They are not part of `npm test`, because they need a browser and a running app.
 
 | Script | What it does |
 | --- | --- |
-| `screenshots.mjs` | Saves screenshots of the main screens into `assets/screenshots/` |
+| `screenshots.mjs` | Saves screenshots of the main screens into `docs/screenshots/` |
 | `accessibility.mjs` | Runs the axe accessibility checker (including colour contrast) on 11 page states, on desktop and phone widths |
 | `smoke.mjs` | Does what the HR manager does: dashboard, search, change a salary, see it in recent changes. **Changes one salary**, so reseed afterwards |
 | `keyboard.mjs` | Tab order, the "skip to content" link, sorting with Enter, and the salary dialog (focus stays inside, Escape closes it, focus returns) |
@@ -24,10 +24,10 @@ npm run dev -w api
 npm run dev -w web          # http://localhost:5173
 
 # 3. Run the checks
-node scripts/qa/accessibility.mjs
-node scripts/qa/keyboard.mjs
-node scripts/qa/smoke.mjs       # changes one salary: run `npm run seed -w api` afterwards
-node scripts/qa/screenshots.mjs
+node docs/qa/accessibility.mjs
+node docs/qa/keyboard.mjs
+node docs/qa/smoke.mjs       # changes one salary: run `npm run seed -w api` afterwards
+node docs/qa/screenshots.mjs
 ```
 
 Set `APP_URL` to check another address, for example the deployed app.

@@ -1,4 +1,4 @@
-// Uses the app with the keyboard only, and reports what happens. See scripts/qa/README.md.
+// Uses the app with the keyboard only, and reports what happens. See docs/qa/README.md.
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright-core';
 

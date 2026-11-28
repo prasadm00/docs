@@ -2,7 +2,7 @@
 
 This document explains the system from the outside in: who uses it, what it is made of, how it is deployed, and how a user moves through it. Detailed design (tables, API, class structure) is in the [low-level design](LLD.md) and the [API contract](API.md).
 
-Related: [Requirements](../product/REQUIREMENTS.md) · [User stories](../product/USER_STORIES.md) · [Decisions](DECISIONS.md)
+Related: [Requirements](REQUIREMENTS.md) · [User stories](USER_STORIES.md) · [Decisions](DECISIONS.md)
 
 ## 1. System context
 

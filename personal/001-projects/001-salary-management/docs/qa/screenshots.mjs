@@ -1,10 +1,10 @@
-// Takes screenshots of the running app into assets/screenshots. See scripts/qa/README.md.
+// Takes screenshots of the running app into docs/screenshots. See docs/qa/README.md.
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
 
 const APP = process.env.APP_URL ?? 'http://localhost:5173';
-const OUT = path.join(import.meta.dirname, '..', '..', 'assets', 'screenshots');
+const OUT = path.join(import.meta.dirname, '..', 'screenshots');
 mkdirSync(OUT, { recursive: true });
 
 const browser = await chromium.launch();

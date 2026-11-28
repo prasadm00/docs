@@ -2,7 +2,7 @@
 
 The agreement between the React app and the Express API. Tests and code are written against this file.
 
-Related: [Data model](LLD.md) · [User stories](../product/USER_STORIES.md) · [Design](DESIGN.md)
+Related: [Data model](LLD.md) · [User stories](USER_STORIES.md) · [Design](DESIGN.md)
 
 ## Try it
 

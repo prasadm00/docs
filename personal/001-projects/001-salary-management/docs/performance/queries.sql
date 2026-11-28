@@ -1,6 +1,6 @@
 -- The main queries the API runs, written out with sample values.
 -- Each one is run with EXPLAIN ANALYZE, which runs the query and shows how PostgreSQL did it.
--- Run everything with: scripts/performance/run.sh
+-- Run everything with: docs/performance/run.sh
 
 \qecho
 \qecho '--- Q01 list: first page, sorted by name'

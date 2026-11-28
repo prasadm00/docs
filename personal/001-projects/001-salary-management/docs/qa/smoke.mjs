@@ -1,5 +1,5 @@
 // End-to-end smoke test: does what the HR manager does, in a real browser, against the seeded data.
-// It CHANGES one salary. Run `npm run seed -w api` afterwards to reset the data. See scripts/qa/README.md.
+// It CHANGES one salary. Run `npm run seed -w api` afterwards to reset the data. See docs/qa/README.md.
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright-core';
 
