@@ -1,1251 +1,777 @@
-# NGA alerts and push notifications — a practical flow guide
+# NGA Alerts Flow for GEN001 and A001 — End-to-End Technical Deep Dive
 
-**Primary entry point:** `lambda/iot2-nga-iot-alert-processor.ts`  
-**Source:** code pasted in this conversation, reviewed 1 November 2026  
-**Purpose:** explain the behavior, decisions, data, failure paths and operational checks without repeatedly tracing the source.
+**Entry point:** `lambda/iot2-nga-iot-alert-processor.ts` → `handler`
+**Repository:** `platform-nga-alert-management`
+**Verified against code on:** 5 Dec 2026 (files read, plus a Jest run of the three related test files)
 
-> **The central idea:** an incoming alert can create three different outcomes: a stored alert, a realtime AppSync event, and a request for mobile push. Those outcomes are separate. A stored alert does not prove a push was queued; a queued push does not prove a phone displayed it.
+**Legend used in this document**
 
-## Contents
+| Mark | Meaning |
+|---|---|
+| ✅ Confirmed | Directly visible in the code or CDK configuration I read |
+| 🤔 Inference | My reasoning from the code. Not stated anywhere |
+| ❓ Not confirmed from the provided code | Needs a file, system or person outside this repo |
 
-1. [Scope and the most important findings](#1-scope-and-the-most-important-findings)
-2. [Big picture and terminology](#2-big-picture-and-terminology)
-3. [Infrastructure and trigger](#3-infrastructure-and-trigger)
-4. [Main handler, step by step](#4-main-handler-step-by-step)
-5. [Input validation and alert storage](#5-input-validation-and-alert-storage)
-6. [Realtime publication through AppSync](#6-realtime-publication-through-appsync)
-7. [Push eligibility and enrichment](#7-push-eligibility-and-enrichment)
-8. [How Pro recipients are selected](#8-how-pro-recipients-are-selected)
-9. [Working-hours rules](#9-working-hours-rules)
-10. [Throttling, first notifications and buffering](#10-throttling-first-notifications-and-buffering)
-11. [Exact SQS payload and handoff](#11-exact-sqs-payload-and-handoff)
-12. [Worked scenarios](#12-worked-scenarios)
-13. [Failures, retries and duplicates](#13-failures-retries-and-duplicates)
-14. [Data stores, configuration and permissions](#14-data-stores-configuration-and-permissions)
-15. [Troubleshooting playbook](#15-troubleshooting-playbook)
-16. [Review findings and focused tests](#16-review-findings-and-focused-tests)
-17. [Function reference](#17-function-reference)
-18. [Interview explanations and revision](#18-interview-explanations-and-revision)
-19. [What completes the consumer documentation](#19-what-completes-the-consumer-documentation)
-20. [Evidence and service references](#20-evidence-and-service-references)
+> All IDs, names and values in the examples are made up. No real secrets, account IDs or user data are included.
 
 ---
 
-## 1. Scope and the most important findings
+## Table of contents
 
-The supplied material contains the alert infrastructure stack, the NGA Kinesis handler, its alert/push helpers, SQL user lookup and AppSync sender. Several functions are pasted twice; this document treats matching copies as one implementation. Escaped characters and formatting artifacts are treated as paste formatting, not intentional TypeScript syntax.
+1. [Purpose and outcome](#1-purpose-and-outcome)
+2. [One-minute explanation](#2-one-minute-explanation)
+3. [Big-picture architecture](#3-big-picture-architecture)
+4. [Important concepts and terminology](#4-important-concepts-and-terminology)
+5. [End-to-end flow](#5-end-to-end-flow)
+6. [Data and state changes](#6-data-and-state-changes)
+7. [Error handling and failure scenarios](#7-error-handling-and-failure-scenarios)
+8. [Security and reliability](#8-security-and-reliability)
+9. [Observability and testing](#9-observability-and-testing)
+10. [Important design decisions and trade-offs](#10-important-design-decisions-and-trade-offs)
+11. [Code map](#11-code-map)
+12. [Interview questions and answers](#12-interview-questions-and-answers)
+13. [Quick revision sheet](#13-quick-revision-sheet)
+14. [Accuracy and open questions](#14-accuracy-and-open-questions)
 
-**The current push-consumer implementation is not included.** The verified path ends at an SQS `SendMessage` call or a DynamoDB buffer write. Endpoint registration, consumer validation, final preferences, SNS/FCM/APNs delivery and buffer release cannot be established from these snippets. Earlier documentation or comments are not substituted for the missing current implementation.
+---
 
-### Read these before relying on comments or logs
+## 1. Purpose and outcome
 
-| What might be assumed | What the pasted implementation actually does |
+### The problem in plain words
+
+Pool and spa equipment (the "NGA" product line) reports problems as alert messages. The platform has to do three things with every alert:
+
+1. **Keep a record** of it so the app can show an alert history.
+2. **Tell open apps right now** so the screen updates live.
+3. **For a few important alerts, send a phone push notification.**
+
+This Lambda does all three. This document focuses on the two alert codes that can trigger a push:
+
+| Alert code | What the code tells us | Push path |
+|---|---|---|
+| `GEN001` | Category `CRITICAL_ALERTS` / sub-category `EQUIPMENT_ERRORS`. Only for 7 equipment types. The code comments call it a "VSP disconnect" style alert ("Pro" alert) | **Per-user flow**: find users, check working hours, throttle, send or buffer |
+| `A001` | Category `SITE_ACTIVITY` / sub-category `SITE_UPDATES` | **Direct flow**: enrich with site/space/temperature, send one message to the push queue |
+
+❓ **Not confirmed from the provided code:** the business meaning of `A001` (what physical event it represents). The code only shows its category mapping.
+
+### Who or what starts it
+
+A batch of records arriving on an **Amazon Kinesis Data Stream** (a managed, ordered, temporary log of messages). The stream is fed by **AWS IoT Core rules** that match MQTT topics published by NGA devices. ✅
+
+### What success looks like
+
+For one record, success means:
+
+- The alert exists in the DynamoDB table `iot2_alerts` (or was already there).
+- An AppSync publish was attempted (its failure does not fail the record).
+- For eligible alerts, a push message was placed on SQS queue `iot2-push-notifications-queue`, or buffered/throttled by rule (GEN001 only).
+- The record is **not** returned in `batchItemFailures`.
+
+✅ Important: the push part is *best effort*. A push failure is logged and the record still counts as successful.
+
+---
+
+## 2. One-minute explanation
+
+> "Devices publish alert messages over MQTT. AWS IoT Core rules copy them into a Kinesis stream, partitioned by device ID so each device's alerts stay ordered. A Lambda, `iot2-nga-iot-alert-processor`, reads batches of up to 100 records. For each record it validates the JSON, writes it to DynamoDB with a conditional put so duplicates don't overwrite, and publishes it to AppSync so apps update live. Then it decides about push notifications. Only `A001`, and `GEN001` for seven supported equipment types, are eligible. `A001` is enriched with site, space and latest water temperature, then sent straight to an SQS push queue. `GEN001` goes through a per-user flow. The Lambda looks up the site's users in RDS, checks each user's working hours, throttles to one notification per 10 minutes, and either enqueues the push or buffers it in DynamoDB. The Lambda uses partial batch responses, so only records that failed validation or the DynamoDB write get retried. Push and AppSync problems are deliberately non-fatal."
+
+---
+
+## 3. Big-picture architecture
+
+### Components and responsibilities
+
+| Component | Real name in project | Responsibility |
+|---|---|---|
+| Device | NGA equipment/controller | Publishes alert JSON on MQTT topics. ❓ Device firmware is outside this repo |
+| IoT rule | `EquipmentAlertsRule`, `SystemAlertsRule` (`lib/alert-mgmt-iot-rules-stack.ts`) | Copies matching MQTT messages to Kinesis with partition key `${deviceId}`. Failed rule actions go to SQS rule DLQs |
+| Kinesis stream | `iot2-nga-iot-alert-kinesis-ds-<stage>` (`alert-mgmt-kinesis-stack.ts`) | 24 h retention, on-demand mode. Buffer between IoT Core and Lambda |
+| Event source mapping | `KinesisEventSource` in `alert-mgmt-lambda-stack.ts` | Batch 100, 2 s window, `LATEST`, `bisectBatchOnError`, `retryAttempts: 3`, `reportBatchItemFailures` |
+| Lambda | `iot2-nga-iot-alert-processor-<stage>` | Orchestrates the whole flow. Node.js 22, 512 MB, 30 s timeout, inside a VPC |
+| Alert store | DynamoDB `iot2_alerts` (imported, not created, by `alert-mgmt-dynamo-stack.ts`) | Permanent record with 14-day TTL |
+| AppSync | GraphQL mutation `postAlertEvent` (`appSync/sendCurrentStatetoAppSync.ts`) | Real-time fan-out to apps. Signed with SigV4 |
+| Push eligibility rules | `lib/shared/utils/NgaAlertConfig.ts` | Which alert codes and equipment types may push, and their category |
+| Business logic | `lib/shared/utils/alertService.ts` | Write, publish, push, working hours, throttle, buffer |
+| Device state | DynamoDB `iot2_device_current_state` | Space name → space UUID lookup (A001) |
+| Telemetry | DynamoDB `iot2_telemetry_data` | Latest water temperature (A001) |
+| NGA database | RDS MySQL via `services/ngaDbService.ts` | Site name/address, site users (`site`, `site_user` tables), site time zone |
+| Working-hours config | DynamoDB `iot2_push_notification_workinghours_config` | Per-user working window (GEN001) |
+| Buffer table | DynamoDB `iot2_push_notification_buffer` | Holds `PENDING` (buffered) and `SENT` (throttle log) notifications |
+| Push queue | SQS `iot2-push-notifications-queue` | Hand-off to the push consumer. ❓ Consumer is not in this repo |
+| Secrets Manager | DB secret (id from env `FLUIDRA_DATABASE_SECRET`) | RDS credentials |
+
+### Diagram 1: components
+
+```mermaid
+flowchart LR
+    DEV["NGA device"] -->|MQTT alert| RULE["IoT Rule<br/>EquipmentAlertsRule"]
+    RULE -->|partition key deviceId| KDS[("Kinesis stream")]
+    RULE -. rule error .-> RDLQ[["Rule DLQ (SQS)"]]
+    KDS -->|batch 100 / 2s| LAM["Lambda<br/>iot2-nga-iot-alert-processor"]
+    LAM -->|1 conditional put| ALERTS[("DynamoDB<br/>iot2_alerts")]
+    LAM -->|2 postAlertEvent| APPSYNC["AppSync"]
+    LAM -->|3 push decision| PUSH{"A001 or GEN001?"}
+    PUSH -->|A001| ENR["Enrich: device state,<br/>RDS, telemetry"]
+    ENR --> SQS[["SQS<br/>iot2-push-notifications-queue"]]
+    PUSH -->|GEN001| PERUSER["Per-user flow"]
+    PERUSER -->|send| SQS
+    PERUSER -->|buffer / SENT log| BUF[("DynamoDB<br/>push_notification_buffer")]
+    SQS -.-> CONS["Push consumer<br/>(not in this repo)"]
+```
+
+### Diagram 2: data sources used for push
+
+```mermaid
+flowchart TB
+    LAM["Lambda"] --> DS[("iot2_device_current_state<br/>space UUID")]
+    LAM --> TD[("iot2_telemetry_data<br/>water temperature")]
+    LAM --> RDS[("RDS: site, site_user<br/>names, address, users, time zone")]
+    LAM --> WH[("workinghours_config<br/>per-user window")]
+    LAM --> BF[("push_notification_buffer<br/>throttle + pending")]
+    LAM --> SM["Secrets Manager<br/>DB credentials"]
+```
+
+---
+
+## 4. Important concepts and terminology
+
+| Term | Simple meaning |
 |---|---|
-| The first push waits five minutes | Computes a default 300-second delay, but the `DelaySeconds` field in `SendMessageCommand` is commented out. This code does not apply a per-message delay. The queue could have a separate default delay; its definition is missing. |
-| “Registered users” passed preferences and mobile registration checks | Returns SQL site users with non-null `pro_user_id`. The shown path does not call `isUserRegisteredForAlert` or check mobile endpoint registration. |
-| Buffered alerts automatically send next morning | Writes a `PENDING` row. No worker that reads/releases that row is supplied. |
-| `SENT` means delivered to the phone | Normally means the enqueue helper returned and a bookkeeping row was written. With a missing queue URL, it can even be recorded without an enqueue. |
-| A duplicate stored alert will not generate another notification | Only the duplicate DynamoDB put is skipped. AppSync and push processing continue. |
-| “Published to AppSync” proves success | The HTTP helper catches errors internally and does not check HTTP status or GraphQL `errors`. Its caller can log success despite rejection/failure. |
-| Working hours use the current time | They use the alert's timestamp. Throttling uses the current processing time. |
-| The throttle is per site or per equipment | The query is keyed only by Pro user ID. Different sites/devices share that user's recent-history window. |
-| The configured Lambda DLQ catches exhausted Kinesis records | The function has a DLQ, but the shown Kinesis event source has no `onFailure` destination. These are different mechanisms. [AWS references](#20-evidence-and-service-references) explain the distinction. |
+| **Alert event** (`AlertEvent` type in `alertService.ts`) | The JSON message from the device. Required: `deviceType`, `deviceId`, `alertId`, `timestamp` (epoch milliseconds), `payload`. Optional: `siteId`, `siteName`, `context`, `alertCode`, `userId`, `dataModelVersion` |
+| **`alertCode`** | Code such as `GEN001`, `A001`. Read as `evt.alertCode ?? evt.payload?.alertCode` |
+| **`equipmentType`** | Read from `evt.payload.equipmentType`. Matters only for GEN001 |
+| **Push-eligible** | `isNgaPushEligible(alertCode, equipmentType)` returns true |
+| **"Pro" alert code** | Name for codes in `NGA_PRO_PUSH_ALERT_CODES`. Today only `GEN001`. These use the per-user flow |
+| **Category / subCategory** | Labels set by `getNgaAlertCategory`: `CRITICAL_ALERTS/EQUIPMENT_ERRORS` (GEN001), `SITE_ACTIVITY/SITE_UPDATES` (A001). Added to the push message |
+| **`siteId`** | The site **UUID** from the device message. (Different from the numeric `site_id` in RDS) |
+| **Space** | A pool/spa area in a site. A001 carries a display name in `payload.parameters.space`, such as `Spa(1)`. It is mapped to a `spaceId` UUID |
+| **`timestampAlertId`** | DynamoDB sort key built by `buildTimestampAlertId`: `TS#<13-digit-millis>#ALERT#<alertId>` |
+| **`proUserId`** | The user ID taken from `site_user.pro_user_id`. Used as the recipient and as the key in the working-hours and buffer tables |
+| **Working hours** | A user's allowed window: `isActive`, `days[]`, `startTime`, `endTime`. Time zone comes from the site, not from this config |
+| **Throttle window** | 10 minutes by default (`PUSH_THROTTLE_WINDOW_MS`). Minimum gap between notifications per user |
+| **Buffer table** | `iot2_push_notification_buffer`. Key: `userId` (partition) + `timestamp` (ISO string, sort). Stores `PENDING` and `SENT` rows |
+| **`batchItemFailures`** | Lambda's return value that lists only the records to retry (identified by Kinesis sequence number) |
+| **TTL** (time to live) | `expiresAt` attribute. DynamoDB deletes items after it. Default 14 days (`TTL_DAYS`) |
+| **SQS `DelaySeconds`** | Hides an SQS message for up to 15 min. See the known gap in §7 |
+| **SigV4** (Signature Version 4) | AWS request signing. Used when calling AppSync with IAM credentials |
 
-**Reading rule:** statements about the supplied functions describe observed behavior. Risks describe possible consequences, not confirmed production incidents. Proposed fixes are explicitly labeled recommendations.
+---
 
-## 2. Big picture and terminology
+## 5. End-to-end flow
 
-Think of an alert-processing office:
+### Diagram 3: main successful path (GEN001)
 
-- **Alert storage** is the incident register: “This happened.”
-- **AppSync** is a live announcement to connected applications.
-- **Push preparation** decides whether to request a phone notification.
-- **SQS** is the handoff tray for a separate delivery worker.
-- **The buffer table** is a pending-work register and recent-notification history.
+```mermaid
+sequenceDiagram
+    participant IoT as IoT Rule
+    participant K as Kinesis
+    participant H as handler
+    participant D as DynamoDB iot2_alerts
+    participant A as AppSync
+    participant R as RDS
+    participant W as DynamoDB config/buffer
+    participant Q as SQS push queue
 
-The register, announcement and handoff tray do not update atomically. One can succeed while another fails.
+    IoT->>K: put record (key = deviceId)
+    K->>H: batch of up to 100 records
+    H->>H: decode base64 JSON, validateAlertEvent
+    H->>D: PutItem (conditional)
+    H->>A: postAlertEvent (errors swallowed)
+    H->>H: isNgaPushEligible, set category
+    H->>R: getSiteUsersBySiteUuid
+    loop each proUserId
+        H->>W: GetItem working hours
+        H->>W: Query last buffer item (throttle)
+        H->>Q: SendMessage (userId set)
+        H->>W: PutItem status SENT
+    end
+    H-->>K: { batchItemFailures: [] }
+```
+
+### Stage 1. Ingest: device → IoT rule → Kinesis
+
+- **Trigger:** device publishes on a topic matching the filter.
+- **Handler:** AWS IoT rule `EquipmentAlertsRule` (and `SystemAlertsRule`) in `alert-mgmt-iot-rules-stack.ts`.
+- **Input:** MQTT message. In `config/dev.json` the topic filters are `alert/nga/+/system` and `alert/nga/+/equipment/+/+`. ✅
+- **Action:** SQL `SELECT *, deviceId as deviceId FROM '<filter>'`, then write to Kinesis with partition key `${deviceId}`. ✅
+- **Failure:** the rule's `errorAction` sends the failed message to an SQS rule DLQ (dead-letter queue). ✅ Nobody reads that DLQ in this repo.
+- 🤔 The partition key keeps all alerts for one device on one shard, so they are delivered in order.
+- ❓ The meaning of each `+` in the topic is not documented in the code.
+
+### Stage 2. Receive the batch
+
+- **Trigger:** Kinesis event source mapping (100 records or 2 s, whichever first). ✅
+- **Handler:** `handler(event)`. It loops over `event.Records` **one by one, sequentially**.
+- **Record ID for failures:** `record.kinesis.sequenceNumber`, else `record.eventID`, else `"unknown"`.
+- Each record sits in its own `try/catch`. A throw adds the ID to `batchItemFailures`. The loop continues with the next record. ✅
+
+### Stage 3. Decode and validate
+
+- **Function:** `decodeKinesisJson` (base64 → UTF-8 → `JSON.parse`), then `validateAlertEvent`.
+- **Checks (any failure throws → record fails):**
+  - `kinesis.data` is a non-empty string
+  - the parsed value is an object
+  - `deviceType`, `deviceId`, `alertId` are non-empty strings
+  - `timestamp` is a finite number greater than 0 (milliseconds)
+  - `payload` is not `undefined`/`null`
+- **Only a warning:** an object payload without `alertCode` logs `payload.alertCode missing/empty`.
+- **Not validated:** `siteId`, `alertCode` type, `equipmentType`, payload shape. ✅
+
+### Stage 4. Store the alert (fatal if it fails)
+
+- **Function:** `writeToDynamo(evt)` in `alertService.ts`.
+- **Item written:** `deviceId` (partition key), `timestampAlertId` (sort key), `timestamp` (ms), `alertId`, `deviceType`, `context`, `siteId` (or `null`), `spaceId` (or `null`), `dataModelVersion` (default 1), `payload`, `isRead: false`, `expiresAt`, `createdAt` (ISO), plus `alertCode`, `category`, `subCategory` when present.
+- **Condition:** `attribute_not_exists(deviceId) AND attribute_not_exists(timestampAlertId)`. So the same device + timestamp + alertId cannot be written twice.
+- **Duplicate:** `ConditionalCheckFailedException` → logs "Duplicate event, skipping put" and **continues to the next stages**. ✅
+- **Other error:** rethrown → record added to `batchItemFailures`.
+
+### Stage 5. Publish to AppSync (non-fatal)
+
+- **Function:** `publishToAppSync(evt)` → `sendAlertNotificationToAppsync`.
+- Skips with a warning if `APPSYNC_URL` or region is empty. Warns if `siteId` is missing (site-based subscriptions may not fire).
+- Builds `AlertEventInput`. Note `timestamp` here is in **seconds** and `payload` is an AWS JSON string (`toAwsJsonString`). The DynamoDB item keeps milliseconds. ✅
+- Sends GraphQL mutation `postAlertEvent`, signed with SigV4, using `cross-fetch`.
+- **Failure:** the handler wraps it in try/catch (non-fatal). In addition, `sendAlertNotificationToAppsync` has its own try/catch that logs and swallows errors, so the handler's catch rarely fires. ✅
+
+### Stage 6. Push decision
+
+- **Function:** handler block "3) Send push notification".
+- `alertCode = evt.alertCode ?? evt.payload?.alertCode`, `equipmentType = evt.payload?.equipmentType`.
+- `isNgaPushEligible(alertCode, equipmentType)`:
+  - normalizes the code with `trim().toUpperCase()`
+  - `GEN001` → true only if `equipmentType` is in `NGA_GEN001_EQUIPMENT_TYPES` (case-insensitive): `vsPump`, `sanitizer`, `sanitizerGen2`, `heatPump`, `orpSensor`, `phSensor`, `gasHeater`
+  - `A001` → true (equipment type ignored)
+  - anything else → false
+- **Not eligible:** logs "Alert not push-eligible; skipping push notification". The record still succeeds. ✅
+- **Eligible:** sets `evt.category` / `evt.subCategory` from `getNgaAlertCategory` (warns if no mapping). Then creates `payload.parameters` if missing.
+
+### Stage 7a. Enrichment for A001 (and any non-exact-`GEN001` code)
+
+The handler uses `isGen001 = alertCode === "GEN001"` (**exact**, no trimming or upper-casing). Everything else takes this branch.
+
+1. Require `payload.parameters.space` and `evt.siteId`. If missing, throws inside an inner try/catch (see failure below).
+2. `getSiteDetailsByDeviceIdForNga(deviceId, spaceName, siteId)` (`services/orionShadowStateService.ts`):
+   - Query `iot2_device_current_state` with `id = deviceId` and sort key `begins_with "nga#spaces#"`.
+   - Parse each item's `payload` JSON, find the one whose `displayName === spaceName`, take its `spaceId` as the space UUID.
+   - Query RDS (`site` table, parameterized `?`) by `site_uuid` for `site_name` and `site_address1`.
+   - Returns `siteUuid` (= input `siteId`), `spaceUuid`, `siteName`, `siteAddress`, and the numeric `siteId`.
+3. Writes to the event: `evt.siteId`, `evt.spaceId`, `evt.siteName ??=`, `evt.spaceName ??=`, and in `payload.parameters`: `space ??=`, `siteName ??=`, `siteAddress ??=`, `siteId ??=` (this one gets the **numeric** RDS site ID unless already set).
+4. Temperature: `getLatestTemperatureByDeviceId(deviceId, spaceId)` queries `iot2_telemetry_data` for keys starting `EquipmentData#watertempSensor#`, keeps rows whose payload `spaceId` matches, picks the newest `timestamp`. If unit is `deciDegreesC`, converts to Fahrenheit with one decimal (`487` → `48.7 °C` → `119.7 F`). Other units: value ÷ 10 labelled `C`. Sets `parameters.temperature ??=` and `parameters.unit ??=`.
+5. **Failure handling:**
+   - Temperature fails → warn, continue without it.
+   - Site/space enrichment fails (missing space, missing site, no device state, space not found, RDS error) → warn "proceeding with available data" and **still sends the push**.
+
+### Stage 7b. GEN001 field preparation (no lookups)
+
+For exact `GEN001`, the handler **skips** site/space/temperature enrichment and sets:
+
+`evt.spaceId = ""`, `evt.spaceName = ""`, `params.space = ""`, `params.siteName = evt.siteName ?? ""`, `params.siteAddress = ""`, `params.siteId = evt.siteId ?? ""`.
+
+So the site name only appears if the device already sent `siteName`.
+
+### Stage 8a. A001 push (direct)
+
+- `isNgaProPushAlertCode("A001")` is false → `sendPushNotification(evt)`.
+- `buildNotificationEvent(evt, undefined)` builds the message (see §6).
+- `SendMessageCommand` to `PUSH_NOTIFICATION_QUEUE_URL`. If the URL is empty it warns and skips.
+- ✅ **No user lookup, no preference check, no throttle, no working-hours check.**
+- ✅ The message has **no `userId`** (unless the event itself carries a top-level `userId`). Who receives it is decided downstream. ❓ Consumer not in repo.
+- Any exception is caught by the handler (`Push notification send failed (non-fatal)`).
+
+### Stage 8b. GEN001 push (per-user flow)
+
+`processPushNotificationsForUsers(evt)` in `alertService.ts`:
 
 ```mermaid
 flowchart TD
-  K["Kinesis alert batch"] --> L["NGA alert processor"]
-  L --> D["DynamoDB alert record"]
-  L --> A["AppSync mutation"]
-  L --> E{"Push eligible?"}
-  E -->|"No"| X["Finish without push"]
-  E -->|"Yes"| R{"Pro per-user route?"}
-  R -->|"No"| Q["Push SQS queue"]
-  R -->|"Yes"| U["SQL users and per-user decisions"]
-  U -->|"Send"| Q
-  U -->|"Outside hours"| B["PENDING buffer record"]
-  U -->|"Throttled"| T["Skip this push"]
-  Q -.-> C["Consumer and mobile delivery: not supplied"]
-  B -.-> W["Buffer release worker: not supplied"]
+    S["evt with GEN001"] --> U["resolveRegisteredUsers<br/>RDS site_user, pro_user_id not null"]
+    U -->|none| N["Return [] and log info"]
+    U -->|users| TZ["timezone = first user's timeZoneId or UTC"]
+    TZ --> L{"For each proUserId"}
+    L --> WH["evaluatePushDecisionForUser<br/>working hours"]
+    WH --> TH["evaluateThrottle<br/>last buffer item"]
+    TH -->|within 10 min| T["action: throttled (nothing saved)"]
+    TH -->|allowed| IN{"Within working hours?"}
+    IN -->|yes| SEND["sendPushNotification then<br/>record SENT"]
+    IN -->|no| BUF["bufferPushNotification<br/>status PENDING"]
 ```
 
-The three branches above describe responsibilities. The actual handler performs storage, AppSync and push preparation **in that order**, not in parallel.
+1. **Resolve users:** `resolveRegisteredUsers` → `getUserPreferencesBySiteId` → `getSiteUsersBySiteUuid(siteId)`. SQL joins `site_user` and `site`, filtered by `site_uuid = ?` and `pro_user_id IS NOT NULL`. Empty or missing `siteId` returns no users. ✅
+2. **Time zone:** `registeredUsers[0]?.timeZoneId || "UTC"`. All users share the site, so one value is used.
+3. **Working hours** (`evaluatePushDecisionForUser` → `getPushWorkingHoursConfig`, a `GetItem` by `userId`):
+   - No config, or `isActive !== true` → send now.
+   - Otherwise `isWithinWorkingHours`: converts the alert timestamp to the site's local weekday and minutes. If `days` is non-empty and today is not in it → outside. If start/end is missing or invalid → treated as inside. Overnight windows (e.g. 22:00–06:00) are handled. The window end is inclusive.
+4. **Throttle** (`evaluateThrottle` → `getLastNotificationTimestamp`): queries the user's newest buffer-table row (`ScanIndexForward=false`, `Limit=1`) regardless of status.
+   - No row → first notification, allowed.
+   - Elapsed ≤ 0 (clock skew) or > 10 min → allowed.
+   - Otherwise → `throttled`: skipped for this user, **not buffered, not sent, nothing written**.
+5. **Within working hours:** `delaySeconds` = 300 for a first notification, else 0. Calls `sendPushNotification(evt, { delaySeconds, proUserId })`. Then `recordNotificationForUser(..., { status: "SENT" })` (failure only warns).
+6. **Outside working hours:** `bufferPushNotification` writes a `PENDING` row containing the full SQS message body. ❓ Whatever later delivers `PENDING` rows is not in this repo.
+7. Returns `UserPushResult[]`. The handler only logs when the list is empty.
 
-| Term | Meaning in this flow |
-|---|---|
-| Alert | The original event, with `alertId`, device identity, timestamp and payload |
-| Push-eligible | The code/equipment combination passes `isNgaPushEligible` |
-| Pro route | An eligible alert code also passes `isNgaProPushAlertCode` |
-| Recipient | In the Pro route, the SQL row's `proUserId` |
-| Working hours | A user's configured days/time range, evaluated in the site's timezone |
-| Throttled | Skipped because a recent history record exists for that user |
-| Buffered | Saved as `PENDING`; no immediate enqueue is performed |
-| Enqueued | SQS accepted a notification request; downstream result is separate |
-| Realtime event | The AppSync publication, independent of push delivery |
+### Stage 9. Return
 
-**Memory aid:** **Store → announce → decide → hand off.** Each step needs its own evidence.
+`return { batchItemFailures }`. Kinesis retries only those records (see §7).
 
-## 3. Infrastructure and trigger
+---
 
-### Main NGA Lambda
+## 6. Data and state changes
 
-| Setting | Supplied value | Practical meaning |
-|---|---|---|
-| Entry point | `lambda/iot2-nga-iot-alert-processor.ts` | The handler documented here |
-| Export | `handler` | Lambda entry function |
-| Runtime | Node.js 22 | Configured Lambda runtime |
-| Memory | 512 MB | Capacity setting, not measured performance |
-| Timeout | 30 seconds | Entire invocation must complete within this limit |
-| Network | Imported VPC, specified security group, private subnets with egress | SQL and outbound AWS/API connectivity must work |
-| Bundle | Minified, source maps enabled, no external modules specified | Dependencies are bundled according to build configuration |
-| Stream start | `LATEST` | A newly created mapping starts from recent records rather than replaying the full retained history |
-| Maximum batch size | 100 | One invocation can contain multiple records |
-| Batch window | Up to 2 seconds | Polling may collect records before invocation |
-| Retry attempts | 3 | Configured stream failure retry limit |
-| Partial failures | Enabled | Handler reports failed record sequence numbers |
-| Bisect on failure | Enabled | Stream error handling can split retry work |
+### Example A: GEN001 (fictional values)
 
-Records are processed sequentially inside the invocation. Pro users for each record are also processed sequentially. A batch with many records and recipients can consume the timeout through accumulated network waits. No throughput measurement is provided.
-
-### Other functions in the same stack
-
-| Function | Trigger shown | Relationship to this guide |
-|---|---|---|
-| NGA alert processor | Main Kinesis stream | Primary scope |
-| Orion alert processor | Separate Orion Kinesis stream | Shares role/DLQ and some settings; handler body not supplied |
-| Alert counter handler | Alerts-table DynamoDB stream, batch 50, three retries | Counter behavior cannot be derived from the stack alone |
-| Robot alert processor | IoT and Scheduler invocation permissions; comments describe direct rules and delayed robot checks | Separate path; not the NGA Pro buffer-release worker |
-
-The robot comments about a 200-minute schedule do **not** establish a scheduler for NGA `PENDING` push records. The two features must not be conflated.
-
-### DLQ distinction
-
-The stack creates a 14-day-retention SQS queue, retained outside `dev`, and assigns it as the Lambda function's `deadLetterQueue`. The NGA stream mapping does not show an event-source `onFailure` destination. For Kinesis, inspect/configure that event-source destination explicitly before expecting exhausted stream failures to appear in the DLQ. The function DLQ configuration alone does not establish that behavior.
-
-## 4. Main handler, step by step
-
-For every record in `event.Records ?? []`:
-
-1. Choose a record identifier: Kinesis sequence number, else `eventID`, else `"unknown"`.
-2. Require non-empty `kinesis.data`.
-3. Base64-decode the data, convert UTF-8 text and parse JSON.
-4. Validate the minimum alert fields.
-5. Attempt the conditional DynamoDB insert.
-6. If the item already exists, skip only that put and continue. For another database error, fail the record.
-7. Attempt AppSync publication. The handler treats thrown publication errors as non-fatal.
-8. Resolve alert code and equipment type; check push eligibility.
-9. If eligible, assign the mapped category/subcategory and prepare/enrich the event.
-10. Choose Pro per-user handling or direct SQS handling.
-11. Catch push-stage errors as non-fatal, subject to the boundaries described below.
-12. If an exception reaches the outer record catch, append the record identifier to `batchItemFailures`.
-13. Continue with later records, then return the failure list.
-
-```mermaid
-flowchart TD
-  S["Next Kinesis record"] --> V["Decode and validate"]
-  V --> P["Conditional alert put"]
-  P -->|"Inserted"| A["Attempt AppSync"]
-  P -->|"Duplicate"| A
-  P -->|"Other error"| F["Report record failure"]
-  V -->|"Error"| F
-  A --> E{"Push eligible?"}
-  E -->|"No"| N["Next record"]
-  E -->|"Yes"| H["Assign category and enrich"]
-  H --> R{"Pro alert code?"}
-  R -->|"Yes"| U["Per-user decisions"]
-  R -->|"No"| Q["Direct SQS send"]
-  U --> N
-  Q --> N
-  F --> N
-```
-
-AppSync and push helper failures are mostly swallowed at their respective boundaries. The diagram's ordinary continuation does not mean every side effect succeeded.
-
-### A subtle catch boundary
-
-`const params = (evt.payload.parameters ??= {})` is outside the push-send `try/catch`. Validation only requires payload to be non-null. An eligible event with a primitive payload can fail when assigning `parameters`, after storage/AppSync have already been attempted. That exception reaches the **outer** catch and reports a record failure. “Push errors are non-fatal” is therefore not a statement about every line after the push-eligibility check.
-
-### Missing event records
-
-An event with no `Records` becomes an empty batch and returns `{ "batchItemFailures": [] }`. That is not evidence that a valid Kinesis event was processed.
-
-## 5. Input validation and alert storage
-
-### Required input
-
-| Field | Actual validation | Not guaranteed by that validation |
-|---|---|---|
-| `deviceType` | Non-empty trimmed string test | A known device family; the value itself is not normalized |
-| `deviceId` | Non-empty string | A provisioned Thing or authorized device |
-| `alertId` | Non-empty string | UUID format or globally unique identity |
-| `timestamp` | Finite number greater than zero | Integer milliseconds, plausible date, or even a value within JavaScript Date range |
-| `payload` | Exists and is not null | Object shape, nested parameter types or a valid alert code |
-| `payload.alertCode` | Warning if missing on an object payload | Required status; processing is not rejected just for this warning |
-| `siteId`, `spaceId` | Not required here | A complete AppSync or push audience |
-
-The timestamp validator's name says epoch milliseconds, but a positive seconds value can pass it. The rest of the code then treats it as milliseconds, producing wrong dates, expiry and working-hours decisions.
-
-### Example incoming alert
-
-The identifiers below are fictional. `A001` is shown because its category mapping is supplied; its inclusion in the omitted eligibility set still needs confirmation.
+**Input (decoded Kinesis record):**
 
 ```json
 {
   "deviceType": "nga",
-  "deviceId": "CTRL-DEMO-001",
-  "alertId": "alert-demo-001",
-  "timestamp": 1793613600000,
-  "siteId": "site-demo-uuid",
-  "dataModelVersion": 39,
-  "payload": {
-    "alertCode": "A001",
-    "equipmentType": "gasHeater",
-    "parameters": {
-      "space": "Spa"
-    }
-  }
-}
-```
-
-This example timestamp is **2 November 2026, 10:00 UTC**. A Kinesis record carries the base64 encoding of this JSON text in `record.kinesis.data`, not this object directly at the handler's top level.
-
-### Alert table key and item
-
-Partition key: `deviceId`.
-
-Sort key: `timestampAlertId`, constructed as:
-
-```text
-TS#1793613600000#ALERT#alert-demo-001
-```
-
-The timestamp text is padded to at least 13 characters; it is not truncated to 13. The validator does not enforce the intended timestamp range or width.
-
-| Stored field | Value/source |
-|---|---|
-| `timestamp` | Original milliseconds |
-| `alertId`, `deviceType`, `context` | Input event |
-| `siteId`, `spaceId` | Input values or null |
-| `dataModelVersion` | Input or 1 via nullish fallback |
-| `payload` | Original payload at write time |
-| `isRead` | false |
-| `createdAt` | ISO datetime from original timestamp |
-| `expiresAt` | Epoch seconds: floor(timestamp / 1000 + TTL days × 86400) |
-| `alertCode` | Truthy top-level code, else truthy nested code |
-| `category`, `subCategory` | Stored only if already truthy on input |
-
-Default TTL interval is 14 days. The code writes an expiry attribute; actual automatic deletion also requires table TTL configuration, which is not included. Alert expiry is based on **event time**; buffer expiry is based on **processing time**.
-
-### What the condition deduplicates
-
-```text
-attribute_not_exists(deviceId) AND attribute_not_exists(timestampAlertId)
-```
-
-The condition prevents replacing an item at the same composite key. It does not prevent all alerts for that device, and it does not deduplicate an `alertId` sent with a different timestamp.
-
-A duplicate exception is explicitly handled and processing continues. Consequently:
-
-- Same device + same timestamp + same alert ID: no second alert insert, but another publication/push attempt is possible.
-- Same alert ID + changed timestamp: a different key, so another alert row can be stored.
-- Same key + modified payload: original stored payload remains, but the replayed event's payload can still be published downstream.
-
-## 6. Realtime publication through AppSync
-
-AppSync publication occurs **before** category assignment and push enrichment.
-
-```mermaid
-sequenceDiagram
-  participant H as Alert handler
-  participant D as Alert table
-  participant P as AppSync helper
-  participant A as AppSync API
-  participant Q as Push preparation
-  H->>D: Conditional put of original event
-  D-->>H: Inserted or duplicate
-  H->>P: Publish original event fields
-  P->>A: Signed postAlertEvent mutation
-  A-->>P: HTTP response and GraphQL body
-  P-->>H: Returns even after caught errors
-  H->>Q: Add category and enrich for push
-```
-
-### AppSync input conversions
-
-| Input concept | AppSync representation |
-|---|---|
-| Millisecond timestamp | `Math.floor(evt.timestamp / 1000)` seconds |
-| Payload object | AWSJSON string |
-| Created datetime | ISO string |
-| Missing site/space/context | null |
-| Data-model version | Input or 1 |
-| Expiry | Epoch seconds |
-| Read state | false |
-
-`toAwsJsonString` preserves a string that is already valid JSON, JSON-encodes an ordinary string, and JSON-encodes other values. Therefore the GraphQL variable's `payload` is serialized JSON, not the original JavaScript object.
-
-The HTTP helper builds the `postAlertEvent(input: AlertEventInput!)` mutation and signs the HTTP request with AWS Signature Version 4 using default credentials, service `appsync` and the supplied region. The selected mutation fields include device/alert IDs, context, dates, site/space and payload. Category/subcategory are not included in the shown mutation input builder.
-
-### Skip and failure behavior
-
-- Empty `APPSYNC_URL`: warn and return.
-- Empty region: warn and return.
-- Missing site ID: warn but still attempt publication.
-- Network/signing/JSON-read errors inside the helper's `try`: caught and logged, not rethrown.
-- HTTP response with a GraphQL error body: no explicit rejection check.
-- Malformed URL: `new URL(...)` is outside the helper's `try`; it can escape to the handler's non-fatal AppSync catch.
-
-**Operational consequence:** a success-looking log is weaker evidence than a verified GraphQL response and subscriber receipt.
-
-### Why the alert row and push payload can differ
-
-At the first write and AppSync call, the original event may have no `spaceId`, mapped category or temperature. Those fields are assigned later, only to the in-memory event used for push. There is no second alert-table update shown. Do not expect the stored alert to automatically acquire push enrichment.
-
-## 7. Push eligibility and enrichment
-
-### Eligibility is a separate decision from category mapping
-
-The helper trims and uppercases its input code for the decision:
-
-1. Non-string alert code → false.
-2. Normalized `GEN001` → call `isNgaGen001EquipmentEligible(equipmentType)`.
-3. Any other code → membership in `NGA_PUSH_ALERT_CODE_SET`.
-
-The full membership sets and the equipment-eligibility helper are absent. It is not possible to list every supported alert/equipment pair from this paste.
-
-| Mapping explicitly provided | Category enum | Subcategory enum |
-|---|---|---|
-| `A001` | `AlertCategory.SITE_ACTIVITY` | `AlertSubCategory.SITE_UPDATES` |
-| `GEN001` | `AlertCategory.CRITICAL_ALERTS` | `AlertSubCategory.EQUIPMENT_ERRORS` |
-
-The **serialized enum values** are not shown. Names above are source symbols, not guaranteed literal values in SQS JSON. An eligible code with no category mapping logs a warning and can continue with undefined or preexisting category fields.
-
-### Code selection and normalization mismatch
-
-The handler selects `evt.alertCode ?? evt.payload?.alertCode`. A top-level empty string wins over a valid nested code because `??` only falls back on null/undefined. The storage helper instead uses truthiness for code fallback. This can yield a stored nested code but a failed eligibility decision.
-
-Also, the handler's `isGen001` uses exact equality with `"GEN001"`. Eligibility and category helpers normalize, but the special enrichment branch does not. For example, `" gen001 "` may pass eligibility and mapping while taking the **non-GEN001 enrichment branch**. The outgoing event type is not normalized either.
-
-### GEN001 branch
-
-For exact `GEN001`, the handler:
-
-- Sets `evt.spaceId` and `evt.spaceName` to empty strings.
-- Sets `parameters.space` and `parameters.siteAddress` to empty strings.
-- Sets parameter site name and site ID from the event or empty strings.
-- Skips site/space lookup and temperature enrichment.
-
-These are assignments, not nullish defaults: existing space-related values can be overwritten. The notification builder later omits a top-level `spaceName` if neither candidate is non-empty. Whether the consumer accepts that shape must be checked in its actual validator.
-
-### Other eligible alerts: site and space
-
-```mermaid
-flowchart TD
-  E["Eligible non-GEN001 alert"] --> V{"Space name and site ID present?"}
-  V -->|"No"| F["Log enrichment failure; retain available data"]
-  V -->|"Yes"| D["Query current-state spaces for device"]
-  D --> M{"Exact displayName match with spaceId?"}
-  M -->|"No"| F
-  M -->|"Yes"| R["Query SQL site by site UUID"]
-  R -->|"Query error"| F
-  R -->|"Success, including no row"| S["Assign space UUID and available site details"]
-  S --> T["Try latest water temperature"]
-  T --> P["Continue to push routing"]
-  F --> P
-```
-
-The current-state query uses partition `id = deviceId` and key prefix `nga#spaces#`. For each returned item, its payload is parsed if it is a JSON string. Invalid JSON entries are skipped.
-
-The first payload whose `displayName === spaceName` is selected. Matching is exact and case-sensitive. A missing `payload.spaceId` is an error. Duplicate display names are ambiguous: the first matching returned item wins. No pagination loop is shown.
-
-The SQL query is parameterized:
-
-```sql
-SELECT site_id AS siteId,
-       site_name AS siteName,
-       site_address1 AS siteAddress
-FROM site
-WHERE site_uuid = ?
-LIMIT 1;
-```
-
-Its parameter is the incoming site UUID, not the device ID. The helper does not independently prove that this device belongs to that site. That relationship must be validated upstream or separately.
-
-A SQL exception causes enrichment to fail; the connection is released in `finally` after acquisition. No SQL row is a warning, not an exception: the helper returns empty site details alongside the supplied UUID and resolved space.
-
-### Two meanings of siteId
-
-| Location | Meaning after enrichment |
-|---|---|
-| `evt.siteId` and notification top-level `siteId` | Site UUID |
-| `parameters.siteId` filled from SQL | Numeric SQL site ID |
-| `spaceId` | Space UUID |
-| SQL recipient query input | Site UUID |
-
-Do not interchange the numeric ID and UUID. Nested parameter values can differ from the top-level routing identifier.
-
-Most enrichment uses `??=`. It fills only null/undefined, not empty strings. An existing empty parameter can therefore block a useful database-derived value. By contrast, `buildNotificationEvent` uses a non-empty-string fallback for site/space names.
-
-### Latest temperature
-
-1. Query telemetry using device partition and prefix `EquipmentData#watertempSensor#`.
-2. Parse each payload, skipping invalid JSON.
-3. Retain payloads with exactly matching `spaceId`.
-4. Sort those payloads by descending `timestamp`, using zero when missing/falsy.
-5. Use the first payload's `value` and `unit`.
-6. Return a string temperature with one decimal place and a display unit.
-
-No pagination, maximum reading age, sensor-quality filter, explicit `currentTemperature` suffix filter or finite numeric-value check is shown. “Latest” means latest among matching items in the retrieved page, not a proven fresh physical measurement.
-
-| Raw unit | Calculation | Example |
-|---|---|---|
-| `deciDegreesC`, also the fallback when unit is falsy | `(value / 10) × 9/5 + 32`; output `F` | 300 → 30°C → `"86.0"`, `"F"` |
-| Any other unit | `value / 10`; output `C` | 300 → `"30.0"`, `"C"`, regardless of what the original unit actually meant |
-
-Temperature failure is explicitly tolerated. The event can continue without a reading. Existing non-null temperature/unit parameters are preserved; the query can still run before that nullish-assignment decision.
-
-## 8. How Pro recipients are selected
-
-After eligibility/enrichment, `isNgaProPushAlertCode` checks normalized membership in `NGA_PRO_PUSH_ALERT_CODES`. The set is not supplied. Do not infer the whole Pro-code list from the VSP-disconnect comments.
-
-For a Pro-routed alert, the call chain is:
-
-```mermaid
-flowchart TD
-  P["processPushNotificationsForUsers"] --> R["resolveRegisteredUsers"]
-  R --> S{"Non-empty top-level siteId?"}
-  S -->|"No"| Z["Return empty recipient list"]
-  S -->|"Yes"| G["getUserPreferencesBySiteId"]
-  G --> J["SQL site and site_user JOIN"]
-  J --> U["Rows with non-null pro_user_id"]
-  U --> T["Use first row timezone or UTC"]
-  T --> L["Process each proUserId sequentially"]
-```
-
-### Exact recipient query
-
-```sql
-SELECT su.site_user_id,
-       su.site_id,
-       su.user_id,
-       su.pro_user_id,
-       su.user_role_id,
-       s.site_name,
-       s.time_zone_id
-FROM site_user su
-INNER JOIN site s ON su.site_id = s.site_id
-WHERE s.site_uuid = ?
-  AND su.pro_user_id IS NOT NULL;
-```
-
-The parameter is the alert's top-level site UUID. The result is mapped to camel-case fields such as `userId`, `proUserId`, `siteName` and `timeZoneId`.
-
-### What this query proves—and does not prove
-
-It proves that a returned row joins the requested site UUID and has a non-null Pro ID. The shown query does not:
-
-- Check whether the mobile app has registered an SNS endpoint/token.
-- Check app-level notification preferences.
-- Check site-level enablement or category preferences.
-- Deduplicate repeated Pro IDs.
-- Exclude empty-string Pro IDs.
-- Filter an active/deleted membership flag or specific user role.
-
-Whether such constraints exist in the database or elsewhere is not supplied.
-
-### The misleading preference helper name
-
-`getUserPreferencesBySiteId` currently returns SQL membership rows. It does not read preference documents. `isUserRegisteredForAlert` exists and would require app, site and equipment-error preference booleans to be true, but it is **not called by the shown main recipient path**.
-
-Likewise, comments claiming explicit `evt.userId` takes precedence are stale for `resolveRegisteredUsers`: the actual implementation requires top-level `siteId` and does not use that override.
-
-### User identity differences
-
-| Path | Identity it uses |
-|---|---|
-| Active `processPushNotificationsForUsers` | `proUserId` for working hours, throttle, buffer and explicit notification `userId` |
-| Alternate `resolvePushConfigUserIds` | Maps SQL `userId` instead |
-| Alternate `shouldSendPushNotificationNow` | Uses that alternate `userId` list; not called from the shown handler |
-| Payload builder | Explicit non-empty user argument, else non-empty `evt.userId` |
-
-This distinction matters if ordinary user IDs and Pro IDs are different namespaces. The active and alternate helpers can read different configuration rows for the same person.
-
-### Timezone lookup is part of the same SQL call
-
-`processPushNotificationsForUsers` takes `registeredUsers[0]?.timeZoneId || "UTC"`. It does not call `getSiteByUuid` or implement a cross-invocation timezone cache. Comments claiming an extra cached lookup after recipient discovery do not match this implementation. The membership SQL query already fetched the timezone—even when it ultimately returns no recipients.
-
-## 9. Working-hours rules
-
-Working-hours config is read from DynamoDB with `Key: { userId: proUserId }` in the active path. The configured window is flat on the item.
-
-```json
-{
-  "userId": "pro-demo-001",
-  "isActive": true,
-  "days": ["mon", "tue", "wed", "thu", "fri"],
-  "startTime": "09:00",
-  "endTime": "17:00"
-}
-```
-
-The timezone is not stored in this model. It comes from the site's SQL row.
-
-### Decision rules in evaluation order
-
-| Condition | Actual result |
-|---|---|
-| Config missing or `isActive !== true` | `shouldSend = true`; working-hours gating is bypassed |
-| Start/end missing or invalid | Return true before checking days or timezone |
-| Valid times, invalid IANA timezone | `Intl.DateTimeFormat` can throw; not treated as UTC fallback |
-| Empty/missing day list | Every day is allowed |
-| Specified day list does not include event's local day | false |
-| Start before end | Current minute must be between both endpoints, inclusive |
-| Start after end | Current minute at/after start **or** at/before end |
-| Start equals end | All minutes on an allowed day pass |
-
-Named days use the first three lowercased characters. Numeric days map `0 = Sunday` through `6 = Saturday`. Unexpected element types can throw because the helper assumes a string or number.
-
-### Three clocks—keep them separate
-
-| Clock | Used for | Consequence |
-|---|---|---|
-| Alert time, `evt.timestamp` | Working-hours decision, alert dates/TTL | Delayed/replayed events retain their original working-hours classification |
-| Processing time, `Date.now()` | Throttle comparison and buffer timestamps/TTL | Queue delay/backlog changes the time used for rate limiting |
-| Consumer/mobile delivery time | Not shown | No recheck at actual delivery is established |
-
-Example: an alert created at 16:59 and processed at 20:00 can pass a 09:00–17:00 window because the decision uses 16:59. It does not imply a phone will be notified during working hours.
-
-### Overnight-window caveat
-
-For `days: ["fri"]`, `startTime: "22:00"`, `endTime: "06:00"`:
-
-- Friday 23:00 passes.
-- Saturday 02:00 fails because Saturday is not in `days`.
-- Friday 02:00 passes, even though it precedes Friday night's start.
-
-The time range wraps midnight, but the day filter uses the current local calendar day. If the business rule means “Friday's shift continuing into Saturday,” the implementation needs different day ownership logic.
-
-Seconds are discarded during hour/minute extraction. A normal window ending 17:00 includes the entire 17:00 minute. Test midnight formatting in the deployed Node/ICU runtime: `hour12: false` is not an explicit guarantee that the formatted hour is always 00 rather than 24.
-
-**Important distinction:** working-hours config missing/inactive does not bypass throttling. It only makes the working-hours decision true.
-
-## 10. Throttling, first notifications and buffering
-
-```mermaid
-flowchart TD
-  U["One SQL Pro user"] --> H["Evaluate event-time working hours"]
-  H --> T["Query latest buffer history for user"]
-  T --> A{"Throttle allows?"}
-  A -->|"No"| X["Return throttled; no new record"]
-  A -->|"Yes"| W{"Within working hours?"}
-  W -->|"No"| B["Write PENDING with complete notification payload"]
-  W -->|"Yes"| Q["Call SQS sender"]
-  Q --> R["Best-effort SENT history write"]
-  R --> S["Return sent result"]
-```
-
-### Finding the last notification
-
-The buffer/history query uses:
-
-- Partition key `userId`.
-- Descending sort order: `ScanIndexForward: false`.
-- `Limit: 1`.
-- Projection of `timestamp` only.
-
-The expected sort key is ISO-8601 timestamp text. Query ordering relies on the actual table schema matching that assumption. The parser also accepts a numeric returned timestamp, but that does not establish support for mixed DynamoDB sort-key types.
-
-No filter on status, site, device, alert code or delivery success is applied. Both `PENDING` and `SENT` records can block another notification.
-
-### Exact throttle decision
-
-Default window: **600,000 ms, or 10 minutes**.
-
-Let `elapsed = processingNow - lastRecordedTimestamp`.
-
-| History / elapsed | Allowed? | First? |
-|---|---|---|
-| No record, or latest timestamp cannot be parsed | Yes | Yes |
-| `elapsed < 0` | Yes | No |
-| `elapsed = 0` | Yes | No |
-| `0 < elapsed < 600000` | No | No |
-| `elapsed = 600000` | No | No |
-| `elapsed > 600000` | Yes | No |
-
-The comparison is **strictly greater than** 10 minutes, not greater than or equal. Future/equal timestamps intentionally allow rather than throttle. That choice can permit bursts under clock anomalies or same-millisecond processing.
-
-### First-notification semantics
-
-“First” means no usable latest history row was found. It does not reliably mean first ever: table cleanup, TTL expiry, malformed timestamps or missing history can make a returning user appear first again.
-
-The orchestration chooses 300 seconds for first notifications and zero for later allowed ones. The sender clamps a supplied delay to 0–900, then does not include it in the request because this line is commented:
-
-```typescript
-// ...(delaySeconds !== undefined ? { DelaySeconds: delaySeconds } : {}),
-```
-
-Therefore the returned `delaySeconds: 300` and text “First notification sent with delay” describe an intended option, not an applied SQS message timer. Enabling the field would be a code change; it has not been made by this documentation task.
-
-### Buffer/history item
-
-| Field | Value |
-|---|---|
-| `userId` | Active path's Pro ID |
-| `timestamp` | Processing-time ISO string |
-| `deviceId`, `siteId`, `alertId` | Event identity |
-| `payload` | Full `buildNotificationEvent` output, including resolved recipient |
-| `status` | `PENDING` or `SENT` |
-| `expiresAt` | Processing time plus configured TTL days, in seconds |
-
-The conditional put prevents replacing an item at the same user/timestamp key. It is not an event-ID deduplication guard. Two alerts for one user recorded in the same millisecond can collide; repeating the same alert at a different timestamp can create another row.
-
-### Buffering does not preserve every alert
-
-Throttle is evaluated **before** deciding between enqueue and buffer. Outside working hours:
-
-1. An allowed alert creates a `PENDING` row.
-2. Another alert for that user within the window is `throttled`.
-3. The second alert does not get its own pending notification record.
-
-Both original alert events can still exist in the alert table. The policy loses push requests within the throttle window; it is not an implemented summary/digest or aggregation feature.
-
-### Concurrency and delivery limitations
-
-- History query then send/write is not atomic. Concurrent invocations can both see no recent row and both enqueue.
-- The query does not request a strongly consistent read. A recent write may not be observed immediately.
-- `SENT` history is written after the send helper returns and is best-effort. If that history write fails, future alerts can bypass the intended throttle.
-- Missing queue URL makes the sender return normally. The caller can then record `SENT` and return `action: "sent"` without an SQS message.
-- A failure during working-hours read, throttle query, enqueue or `PENDING` write escapes the per-user loop. Later users are not processed. The outer push catch logs it as non-fatal for the Kinesis record.
-- A failed `SENT` history write is the exception: it is caught locally and later users continue.
-
-## 11. Exact SQS payload and handoff
-
-### One builder, two destinations
-
-`buildNotificationEvent` is used for both the immediate SQS message and the buffer record's nested payload. This avoids two separate payload-building implementations. The values can still change if the mutable event changes between calls; it is not a transactional consistency guarantee.
-
-| Outgoing field | Source or conversion |
-|---|---|
-| `eventId` | `evt.alertId` |
-| `eventType` | Top-level alertCode if non-null, else nested alertCode; not normalized |
-| `category`, `subCategory` | Event values, usually assigned by mapping |
-| `deviceId`, `siteId`, `spaceId` | Event values |
-| `userId` | First non-empty explicit recipient, else `evt.userId`; omitted if neither |
-| `spaceName` | First non-empty `parameters.space`, else `evt.spaceName` |
-| `siteName` | First non-empty `parameters.siteName`, else `evt.siteName` |
-| `siteAddress` | `parameters.siteAddress ?? ""` |
-| `eventTimestamp` | Floor of event milliseconds / 1000; a number |
-| `payload` | Spread original payload, with a rebuilt parameters object |
-| `payload.parameters.temperature` | Original truthy value, else `""` |
-| `payload.parameters.unit` | Original truthy value, else `"F"` |
-
-The builder is not a validator. `undefined` object properties disappear when JSON-serialized, while null and empty strings remain. `firstNonEmpty` tests trimmed length but returns the original value; it does not trim whitespace from the returned string.
-
-Numeric temperature `0` becomes an empty string due to `||`. String `"0"` or `"0.0"` is preserved. The builder does not add equipment type at the top level; it remains inside `payload` if present there. It does not add `sourceService` or `correlationId`.
-
-### Illustrative enriched message
-
-This example shows the transport shape. Category/subcategory placeholders must be replaced with the actual enum values before using it as a fixture. The recipient illustrates the explicit-recipient builder option, not a claim that A001 belongs to the missing Pro set.
-
-```json
-{
-  "eventId": "alert-demo-001",
-  "eventType": "A001",
-  "category": "<serialized SITE_ACTIVITY value>",
-  "subCategory": "<serialized SITE_UPDATES value>",
-  "deviceId": "CTRL-DEMO-001",
-  "siteId": "site-demo-uuid",
-  "userId": "pro-demo-001",
-  "spaceId": "space-demo-uuid",
-  "spaceName": "Spa",
-  "siteName": "Demo Pool Site",
-  "siteAddress": "Demo address",
-  "eventTimestamp": 1793613600,
-  "payload": {
-    "alertCode": "A001",
-    "equipmentType": "gasHeater",
-    "parameters": {
-      "space": "Spa",
-      "siteName": "Demo Pool Site",
-      "siteAddress": "Demo address",
-      "siteId": 42,
-      "temperature": "86.0",
-      "unit": "F"
-    }
-  }
-}
-```
-
-### Exact GEN001 empty-space consequence
-
-With no usable event-level space name, `spaceId` remains `""` but top-level `spaceName` is omitted after serialization. The shape can resemble:
-
-```json
-{
-  "eventId": "alert-demo-002",
-  "eventType": "GEN001",
-  "category": "<serialized CRITICAL_ALERTS value>",
-  "subCategory": "<serialized EQUIPMENT_ERRORS value>",
-  "deviceId": "CTRL-DEMO-001",
-  "siteId": "site-demo-uuid",
-  "userId": "pro-demo-001",
-  "spaceId": "",
-  "siteName": "Demo Pool Site",
-  "siteAddress": "",
-  "eventTimestamp": 1793613600,
+  "deviceId": "DEVICE-0001",
+  "alertId": "11111111-aaaa-bbbb-cccc-222222222222",
+  "timestamp": 1780516800000,
+  "siteId": "site-uuid-1",
+  "siteName": "Example Pool",
   "payload": {
     "alertCode": "GEN001",
-    "equipmentType": "<eligible equipment type>",
+    "equipmentType": "vsPump",
+    "equipmentId": "eq-1",
+    "alertLevel": "Action_Required",
+    "parameters": { "equipment": "Pool Pump" }
+  }
+}
+```
+
+**Output on the SQS queue (one message per allowed user):**
+
+```json
+{
+  "eventId": "11111111-aaaa-bbbb-cccc-222222222222",
+  "eventType": "GEN001",
+  "category": "CRITICAL_ALERTS",
+  "subCategory": "EQUIPMENT_ERRORS",
+  "deviceId": "DEVICE-0001",
+  "siteId": "site-uuid-1",
+  "userId": "pro-user-1",
+  "spaceId": "",
+  "siteName": "Example Pool",
+  "siteAddress": "",
+  "eventTimestamp": 1780516800,
+  "payload": {
+    "alertCode": "GEN001",
+    "equipmentType": "vsPump",
     "parameters": {
-      "space": "",
-      "siteName": "Demo Pool Site",
-      "siteAddress": "",
-      "siteId": "site-demo-uuid",
-      "temperature": "",
-      "unit": "F"
+      "equipment": "Pool Pump", "space": "", "siteName": "Example Pool",
+      "siteAddress": "", "siteId": "site-uuid-1",
+      "temperature": "", "unit": "F"
     }
   }
 }
 ```
 
-The comment saying the consumer requires all fields to be non-empty conflicts with this producer branch. The consumer code is needed to determine whether this is accepted, rejected or specially handled.
+Notes: `spaceName` is **absent** because `buildNotificationEvent` uses `firstNonEmpty(parameters.space, evt.spaceName)`, both are empty strings, and `JSON.stringify` drops `undefined`. `eventTimestamp` is in seconds. `unit` defaults to `"F"` even when there is no temperature. ✅ (derived from `buildNotificationEvent`)
 
-### SQS send
+### Example B: A001 (fictional values; the sample payload is illustrative)
 
-The actual call contains `QueueUrl` and `MessageBody: JSON.stringify(notificationEvent)`. No message-specific delay, message attributes, FIFO group ID or deduplication ID is sent in this snippet. The configured queue name has no `.fifo` suffix; its actual resource definition is not supplied here.
+**Input:** `payload.alertCode = "A001"`, `siteId = "site-uuid-2"`, `payload.parameters.space = "Spa(1)"`.
+**Lookups:** device-state row with `displayName "Spa(1)"` → `spaceId "space-uuid-9"`. RDS gives site name and address. Telemetry value `385` with unit `deciDegreesC` gives `101.3` F.
 
-If SQS rejects the send, the sender throws and the handler's push catch logs a non-fatal error. If the queue URL is missing/blank, the sender only warns and returns.
-
-### The missing consumer boundary
-
-```mermaid
-flowchart TD
-  Q["SQS message body: verified producer output"] --> C["Consumer handler: code needed"]
-  C --> V["Validate fields and choose recipients"]
-  V --> P["Apply final preferences and resolve endpoints"]
-  P --> M["Build platform-specific message"]
-  M --> S["Push provider request"]
-  S --> R{"Delivery attempt outcome"}
-  R --> O["Accepted by provider"]
-  R --> F["Retry, discard or endpoint cleanup"]
-```
-
-Everything after SQS in this diagram is a **documentation checklist**, not a verified implementation. Provider acceptance still would not establish display/read by a human.
-
-## 12. Worked scenarios
-
-These scenarios assume valid input, successful dependencies and an alert/equipment pair in the missing eligibility sets unless a failure is explicitly introduced. They explain current behavior, not desired behavior.
-
-### Scenario A — an eligible direct-route alert
-
-A controller reports that the spa reached its target temperature.
-
-1. Kinesis delivers the encoded event.
-2. The alert is inserted with the input site ID and any original space ID.
-3. AppSync is attempted using those pre-enrichment fields.
-4. Category mapping runs.
-5. The named space is resolved from current state; SQL provides site display information; telemetry optionally supplies temperature.
-6. The code is assumed not to be in the Pro set, so `sendPushNotification(evt)` is called directly.
-7. No working-hours or throttle check occurs in this route.
-8. No `SENT` buffer/history record is written by this direct call.
-9. The message has an explicit user ID only if one was already on the event. Any later recipient discovery is the consumer's responsibility.
-
-**What you can claim:** a successfully completed SQS request was handed off. **What you cannot claim:** the intended customer was selected or notified by the missing consumer.
-
-### Scenario B — first Pro notification during working hours
-
-Assume the site timezone is UTC, the event occurs Monday at 10:00, the user allows 09:00–17:00, and the history query returns no item.
-
-| Step | Result |
-|---|---|
-| SQL membership lookup | Returns `pro-demo-001` |
-| Working-hours lookup | Active; event is inside the window |
-| History lookup | No row |
-| Throttle | Allowed, first notification |
-| Orchestration option | `delaySeconds = 300` |
-| Actual SQS request | No `DelaySeconds` field |
-| History | Best-effort `SENT` record at processing time |
-| Per-user result | `action: "sent"`, `isFirstNotification: true`, `delaySeconds: 300` |
-
-The result object can report a delay that was not applied. It is also returned to the caller without being comprehensively logged there: the shown handler only checks `results.length === 0`. Do not assume every per-user result appears in logs.
-
-### Scenario C — two sites, one Pro user
-
-- 10:00: an allowed alert for Site A writes history for Pro user P.
-- 10:04: an unrelated alert for Site B resolves the same P.
-- Its history query uses P alone and finds the 10:00 record.
-- The Site B push is throttled; it is neither queued nor buffered by this path.
-
-This may or may not match the product requirement. It is the scope of the current key/query.
-
-### Scenario D — after hours
-
-- At 20:00, an otherwise allowed Pro alert is outside 09:00–17:00.
-- The code writes a `PENDING` item with the full notification payload.
-- At 20:03, another alert for the same user is throttled and does not create another pending item.
-- At 09:00 next day, this supplied code alone does nothing: no timer or release worker has been shown.
-
-Do not document a guaranteed morning delivery without the component that performs it.
-
-### Scenario E — three recipients, middle recipient fails
-
-```mermaid
-sequenceDiagram
-    participant Handler as Alert Handler
-    participant Processor as User Push Processor
-    participant Queue as SQS Queue
-    participant History as Notification History
-
-    Handler->>Processor: Process users A, B and C
-
-    Processor->>Queue: Enqueue notification for A
-    Queue-->>Processor: Success
-    Processor->>History: Record A with status SENT
-    History-->>Processor: Success
-
-    Processor->>Queue: Enqueue notification for B
-    Queue-->>Processor: Send fails
-
-    Note over Processor: Processing stops before user C
-    Processor-->>Handler: Error propagates to push catch
-    Handler->>Handler: Log non-fatal push failure
-
-    Note over Handler: This push error is not added to batchItemFailures
-```
-
-A may receive a push; B's enqueue failed; C was never attempted. The push-stage error by itself does not request a Kinesis retry.
-
-### Scenario F — duplicate after storage succeeds
-
-The same input arrives twice with the same device, timestamp and alert ID.
-
-- First processing stores the alert and attempts notifications.
-- Second processing hits the conditional exception and logs “Duplicate event, skipping put.”
-- It still attempts AppSync again.
-- A direct-route push can be queued again.
-- A Pro push might be throttled, but that is time-based user suppression, not reliable event deduplication.
-
-A replay much later can pass throttling and send again. Conversely, a legitimate different alert soon afterward can be throttled. Deduplication and throttling solve different problems.
-
-## 13. Failures, retries and duplicates
-
-### Failure matrix
-
-| Stage / condition | Local behavior | Record added to failure list? | Consequence |
-|---|---|---|---|
-| Missing Kinesis data | Throw | Yes | No normal alert processing |
-| Invalid decoded JSON or required field | Throw | Yes | Deterministically invalid records can consume retry budget |
-| Non-duplicate alert put error | Throw | Yes | AppSync/push not reached for that attempt |
-| Duplicate alert put | Log and continue | No, solely for duplicate | Downstream work can repeat |
-| Missing AppSync URL/region | Warn and return | No | Realtime update skipped |
-| AppSync network or response-read error in inner helper | Catch/log | No | Caller may still log published |
-| GraphQL `errors` or HTTP error with JSON body | Not checked | No | Rejection may look successful |
-| Missing/nonmatching space or SQL enrichment error | Catch/warn | No | Push may lack useful fields |
-| Temperature error | Catch/warn | No | Push can continue without temperature |
-| Unsafe payload assignment before enrichment try | Outer catch | Yes | Replay can repeat prior store/AppSync side effects |
-| Pro user query / config / throttle error | Escapes Pro loop, caught by handler push catch | No | No automatic retry requested for push; later users skipped |
-| Pro SQS send error | Same | No | Earlier recipients may already be queued |
-| `PENDING` write error | Same | No | Alert exists but pending push may be lost |
-| `SENT` history write error | Local catch/warn | No | Queue may contain message, throttle history missing |
-| Missing queue URL | Warn/return | No | Can falsely record `SENT` in Pro path |
-| Lambda timeout | Invocation ends; no returned failure list | Runtime failure handling | Prior successful side effects can repeat |
-
-A “non-fatal” error means this handler does not deliberately report failure for that error. It does not mean the operation worked or that later stream replay is impossible.
-
-### Kinesis partial failures are checkpoints
-
-The return shape is:
+**Output on the SQS queue (single message, no `userId`):**
 
 ```json
 {
-  "batchItemFailures": [
-    { "itemIdentifier": "12345678901234567890" }
-  ]
+  "eventId": "<alertId>",
+  "eventType": "A001",
+  "category": "SITE_ACTIVITY",
+  "subCategory": "SITE_UPDATES",
+  "deviceId": "<deviceId>",
+  "siteId": "site-uuid-2",
+  "spaceId": "space-uuid-9",
+  "spaceName": "Spa(1)",
+  "siteName": "<from RDS>",
+  "siteAddress": "<from RDS>",
+  "eventTimestamp": 1780516800,
+  "payload": { "...": "...", "parameters": { "space": "Spa(1)", "temperature": "101.3", "unit": "F", "siteId": 123 } }
 }
 ```
 
-The value must be the Kinesis sequence number. The fallback `eventID` or `"unknown"` is useful as a log identifier but is not a safe substitute for a valid stream checkpoint.
+`parameters.siteId` is the numeric RDS ID here, but for GEN001 it is the UUID. This inconsistency is in the code. ✅
 
-With the configured partial-batch mode, Lambda uses the lowest reported failing sequence as the retry checkpoint. Later records can be retried even if this invocation already processed them. With bisection enabled, retry handling splits at the reported sequence. This is why side effects need replay protection. [AWS partial-batch semantics](https://docs.aws.amazon.com/lambda/latest/dg/services-kinesis-batchfailurereporting.html)
+### Records written
 
-Example: records 101, 102 and 103 are processed. 102 fails; 103 succeeds. The handler reports 102. Work at/after that checkpoint can repeat, including 103's successful notification attempts.
+| Store | Key | Notable fields | When |
+|---|---|---|---|
+| `iot2_alerts` | `deviceId` + `timestampAlertId` | `payload`, `isRead=false`, `expiresAt`, `createdAt`, optional `alertCode`, `category`, `subCategory` | Stage 4, once per unique alert |
+| `iot2_push_notification_buffer` | `userId` + `timestamp` (ISO) | `deviceId`, `siteId`, `alertId`, `payload` (full SQS body), `status`, `expiresAt` | GEN001 only: `PENDING` (buffered) or `SENT` (after enqueue) |
+| SQS `iot2-push-notifications-queue` | n/a | Body = `buildNotificationEvent` JSON | A001 once; GEN001 once per user |
+| AppSync | n/a | `postAlertEvent` input, timestamp in seconds | Stage 5 |
 
-### Three separate reliability problems
+⚠️ **Ordering gotcha:** stages 4 and 5 run **before** category and space enrichment (stage 6–7). So the stored and published alert has the original `spaceId` (often `null`) and **no category**, even though the push message has them. ✅ (visible from the handler order)
 
-| Problem | Current protection | Gap |
-|---|---|---|
-| Duplicate alert rows | Conditional put for composite alert key | Same ID with changed timestamp is a new key |
-| Duplicate delivery attempts | User-level throttle only in Pro route | Not event-specific; can race; direct route has no shown guard |
-| Lost handoff after alert storage | Non-fatal catch/log | No durable recovery record for failed enqueue is shown |
-
-**Recommended design options:** define a durable notification intent per event/recipient; use explicit enqueue status and retry ownership; enforce a deliberate atomic throttle policy; make consumer sends idempotent where possible. A transactional outbox or DynamoDB-stream-driven handoff can reduce the database-to-queue failure gap, but neither makes external phone delivery magically exactly once.
-
-## 14. Data stores, configuration and permissions
-
-### Data dependencies
+### Status of a buffer row
 
 ```mermaid
-flowchart TD
-  P["NGA alert processor"] --> A["Alerts table: incident record"]
-  P --> C["Current state: named space lookup"]
-  P --> T["Telemetry: optional temperature"]
-  P --> S["SQL site and site_user"]
-  S --> U["Site UUID, Pro users and timezone"]
-  U --> W["Working-hours table: userId"]
-  W --> B["Buffer table: userId and timestamp"]
-  B --> D{"Per-user outcome"}
-  D --> Q["SQS enqueue"]
-  D --> N["PENDING write or throttle skip"]
+stateDiagram-v2
+    [*] --> PENDING: outside working hours
+    [*] --> SENT: enqueued to SQS
+    PENDING --> Unknown: delivery not in this repo
+    SENT --> [*]: TTL expiry (14 days)
+    PENDING --> [*]: TTL expiry (14 days)
 ```
 
-| Store | Access pattern | Notes |
+✅ This repo only ever **creates** rows. Nothing here moves `PENDING` to another status. ❓ Not confirmed from the provided code: who delivers `PENDING` rows and what status they get afterwards.
+
+### Per-user outcome (not persisted)
+
+| Outcome | Condition | Persisted? |
 |---|---|---|
-| Alerts | Put at `deviceId + timestampAlertId` | Preserves original/pre-enrichment event |
-| `iot2_device_current_state` default | Query device partition and `nga#spaces#` prefix | Exact display-name selection |
-| `iot2_telemetry_data` default | Query device and water-temperature-sensor prefix | Space filtering/sorting in application code |
-| `iot2_push_notification_workinghours_config` default | Get `{ userId: proUserId }` | Strict boolean activation |
-| `iot2_push_notification_buffer` default | Put user/time item; query latest per user | Shared pending queue state and throttle history |
-| SQL `site` | Lookup by UUID | Display metadata and timezone |
-| SQL `site_user` joined to `site` | Rows with non-null Pro ID | Membership, not endpoint/preferences proof |
-| `IoT2-user-notification-preferences` default | Configured name and scan permission | No read in the supplied active Pro recipient chain |
-
-Table names are defaults or injected settings, not proof of a particular deployed environment.
-
-### Environment settings
-
-| Setting | Source/default | Used for |
-|---|---|---|
-| `ALERTS_TABLE_NAME` | Required/injected | Alert writes |
-| `APPSYNC_URL` | Config endpoint or empty | Realtime publish; empty skips |
-| `AWS_REGION` / `REGION` | Runtime/override lookup | AppSync signing |
-| `STAGE` | Stack stage | Environment identity |
-| `CONFIG_PARAM_NAME` | `/nga/alert-mgmt/{stage}/config` | SSM configuration reference; loading code not supplied |
-| `PUSH_NOTIFICATION_QUEUE_URL` | Region/account queue URL composed in stack | SQS handoff |
-| `FLUIDRA_DATABASE_SECRET` | Config `secretkey` fallback to `secretKey` | SQL connection dependency |
-| Current-state / telemetry table variables | Configured names with defaults | Enrichment |
-| Working-hours / buffer table variables | Configured names with defaults | Pro decisions and history |
-| `USER_NOTIFICATION_PREFERENCES_TABLE_NAME` | Default/config name | Present but not used by shown membership lookup |
-| `TTL_DAYS` | 14 | Alert and buffer expiry computation |
-| `PUSH_FIRST_NOTIFICATION_DELAY_SECONDS` | 300 | Calculated first-delay option, currently not sent |
-| `PUSH_THROTTLE_WINDOW_MS` | 600000 | Strict elapsed-time threshold |
-
-The stack does not explicitly set the final three override variables, so their defaults apply to this code unless configured elsewhere. `parseInt` is used without finite/range validation; malformed or negative values can produce nonsensical behavior. For example, a NaN throttle threshold makes a positive elapsed comparison fail rather than expressing a valid time policy.
-
-### Permission intent
-
-| Permission group | Purpose in the stack |
-|---|---|
-| DynamoDB put/update/batch/query/get on alerts | Alert persistence and shared-role needs |
-| DynamoDB query on state and telemetry | Enrichment |
-| DynamoDB get/put/query on working-hours and buffer | User decisions/history |
-| DynamoDB scan on preference table | Granted, but not used by the active shown chain |
-| Kinesis read operations | Stream consumption |
-| AppSync `GraphQL` on configured API ARN | Signed mutation |
-| SQS send to push queue and DLQ | Notification handoff / DLQ permissions |
-| Secrets Manager read | Database credentials |
-| SSM parameter read | Shared configuration |
-| Lambda basic/VPC policies | Logs and network-interface operations |
-
-An IAM grant does not prove that code invokes the corresponding service. The role is shared with Orion, so apparently unused permissions cannot be removed safely without reviewing those paths. Likewise, VPC IAM permission alone does not prove routes, DNS, endpoints, NAT or database security-group rules are correct.
-
-## 15. Troubleshooting playbook
-
-Start with `alertId`, device ID, site UUID, Pro user ID, event timestamp, processing time and Kinesis sequence number. These identifiers join different stages; they are not interchangeable.
-
-### “The alert is visible, but no push arrived”
-
-1. **Confirm storage versus delivery.** A visible alert proves neither eligibility nor SQS handoff.
-2. **Check chosen code.** Inspect top-level and nested alertCode, case and whitespace. Top-level empty string can block the nested code.
-3. **Check eligibility.** Obtain the actual code/equipment allowlists. A category mapping alone is insufficient.
-4. **Check route.** Direct and Pro routes have different recipient/throttle behavior.
-5. **For Pro, inspect SQL membership.** Verify site UUID and returned non-null Pro IDs. An empty result skips push.
-6. **Inspect working-hours config using the Pro ID.** Convert the alert timestamp into the returned site timezone.
-7. **Inspect latest history for that Pro ID.** Include other sites and both statuses. Apply the exact strict-greater-than throttle rule.
-8. **Inspect queue configuration and send outcome.** A blank URL can be silently skipped. SQS errors are non-fatal to the alert record.
-9. **For buffered output, locate the release worker.** `PENDING` alone does not schedule delivery.
-10. **After proven enqueue, move to the consumer.** Its code/logs must establish validation, preferences, endpoints, provider response and retries.
-
-### Symptom-to-cause map
-
-| Symptom | First places to inspect |
-|---|---|
-| First notification arrives sooner than five minutes | Commented `DelaySeconds`; queue-level default |
-| No push after working hours end | PENDING row and missing/failed release mechanism |
-| Different site's alert suppressed | Global per-Pro-user history query |
-| Existing preference says disabled but producer still queues | Active SQL membership path does not call preference helper |
-| Published log but no realtime update | HTTP status / GraphQL errors; site audience; actual subscription contract |
-| Repeated push for same alert | Conditional duplicate handling continues; replay and throttle races |
-| First user succeeds, later users do not | Uncaught per-user dependency error stops the loop |
-| `SENT` row but no queue message | Blank queue URL; missing send telemetry; do not rely on status name |
-| Wrong temperature | Raw unit fallback, stale reading, first query page, mismatched timestamp/value type |
-| Missing space info | Exact display name, missing `spaceId`, pagination, GEN001 branch, nullish defaults |
-| Date near 1970 | Seconds passed where milliseconds expected |
-| Throttle unexpectedly allows | No history, bad timestamp, equal/future timestamp, stale read, race |
-| Configured weekday appears wrong for overnight shift | Calendar-day filter is evaluated before the wrapping time range |
-
-### Logs available and logs missing
-
-The code logs batch count, validated identity, put success/duplicate, AppSync messages, skip/warning/error paths and some recipient resolution. It does not establish end-to-end delivery tracing. The main handler does not log every returned `UserPushResult`, and `sendPushNotification` does not retain/log the SQS result in the supplied implementation.
-
-Recommended outcome fields are `stage`, `alertId`, `deviceId`, site UUID, Pro ID, reason, source sequence, enqueue message ID and processing timestamp. Avoid copying access tokens, mobile tokens or secrets into logs. The existing AppSync helper logs full variables/payloads; review that against data minimization requirements.
-
-Useful operational signals: stream iterator age, Lambda duration/timeouts, invalid-record count, non-fatal publish/send failures, throttled count, pending age/count and missing recipient count. Consumer queue age and provider failures require the missing downstream components.
-
-## 16. Review findings and focused tests
-
-These are source-based review findings, not confirmed production incidents. No application code was modified.
-
-| Finding | Why it matters | Recommended focused check |
-|---|---|---|
-| Calculated delay not sent | Actual timing differs from comments/results | Assert first-send command contains `DelaySeconds: 300` once behavior is intentionally fixed |
-| Preference helper unused | Producer may queue for users without allowed preferences | Disabled app/site/category fixtures; decide which service owns final gating |
-| No shown buffer drain | Pending records may never become messages | Identify worker, trigger, query/index, claim strategy and post-send transition |
-| Misleading SENT outcome on blank URL | False success can suppress later alerts | Blank URL must produce an explicit skipped/error outcome, not sent |
-| AppSync success unchecked | Failures hidden by success logs | HTTP 403, HTTP 200 with GraphQL errors, malformed response and network failure |
-| Per-user failures stop later users | Partial recipient delivery is not recovered | A/B/C recipients with B failing at each dependency |
-| Throttle query and side effects not atomic | Concurrent notifications can both pass | Concurrent invocations for same Pro ID with a controlled history store |
-| Duplicate alert still publishes | Event replay repeats delivery attempts | Process same key twice; assert separate store/publish/send outcomes |
-| Unnormalized GEN001 branch | Similar codes take different enrichment paths | `GEN001`, `gen001`, spaces and conflicting top-level/nested values |
-| Primitive payload accepted | Failure can occur after successful earlier effects | String, number, array and malformed parameter payloads |
-| UserId versus ProUserId helper drift | Different config partitions can be used | Different ordinary/Pro IDs; assert active and alternate caller intent |
-| Working-hours event time vs delivery time | Off-hours delivery can still occur | Delayed processing and buffer release at a different local time |
-| Overnight day ownership | Friday shift may not cover Saturday morning | Friday-only 22:00–06:00 before/after midnight |
-| Missing pagination/freshness rules | Incomplete or stale enrichment | Relevant space/sensor on second page; very old reading |
-| GEN001 empty fields vs consumer comment | Potential contract mismatch | Producer-shaped GEN001 through actual consumer validation |
-| No Kinesis onFailure shown | Exhausted records may not reach expected DLQ | Inspect synthesized mapping and failure destination |
-
-### Minimal behavioral test matrix
-
-| Test | Expected result under current code |
-|---|---|
-| No working config, no history | Working-hours pass; first-send path, without applied per-message delay |
-| Active valid window, event outside | PENDING write if throttle allows |
-| Invalid times with disallowed day | Working-hours returns true before day filter |
-| Equal start/end, allowed day | All-day pass |
-| Exactly 10 minutes elapsed | Throttled |
-| 10 minutes plus 1 ms | Allowed |
-| Last timestamp equal/future | Allowed, not first |
-| Recent PENDING history | Throttled just like recent SENT history |
-| Missing site ID on Pro route | No recipients returned |
-| Duplicate Pro membership rows | No explicit deduplication; later iteration behavior depends on history/read timing |
-| SQS failure for user B | Exception exits loop; user C not attempted |
-| SENT history write failure | Warn; user loop continues |
-| SQL enrichment returns no site row | Helper returns empty display fields; does not throw just for no row |
-| Telemetry `deciDegreesC` value 300 | `"86.0"`, `"F"` |
-| Telemetry other unit value 300 | `"30.0"`, `"C"` |
-| Top-level code empty, nested A001 | Storage can record nested code; eligibility sees empty top-level code |
-| Eligible primitive payload | Can fail at parameters assignment after earlier side effects |
-
-These are proposed tests derived from the pasted functions. They are not reported as executed application tests.
-
-### Improvement order
-
-1. Define the shared producer/consumer contract, actual enum values, code lists and ownership of preference checks.
-2. Make success truthful: distinguish skipped, buffered, enqueued, provider-accepted and displayed/read if client receipts exist.
-3. Resolve the disabled delay and identify/implement the pending-release mechanism.
-4. Introduce explicit retry/recovery for failed notification handoffs without blindly replaying all successful recipients.
-5. Define atomic throttle/deduplication policy and intended scope: per user, per site, per equipment or per event.
-6. Normalize and validate input at one boundary, including units, timestamps, payload structure and identifiers.
-7. Add behavioral tests and failure metrics before changing production routing.
-
-## 17. Function reference
-
-| Function | Plain-English responsibility | Important detail |
-|---|---|---|
-| `handler` | Processes Kinesis records and coordinates all stages | Sequential records; returns partial failures |
-| `decodeKinesisJson` | Base64 → UTF-8 → JSON | JSON parse can throw; not a schema validator |
-| `validateAlertEvent` | Checks minimum required fields | Payload object shape and timestamp units not enforced |
-| `isNonEmptyString` | Checks string with non-whitespace content | Does not transform the value |
-| `isValidEpochMillis` | Checks positive finite number | Name promises more than implementation verifies |
-| `buildTimestampAlertId` | Builds alert sort key | Timestamp plus alert ID determines duplicate key |
-| `computeExpiresAt` | Calculates epoch-second expiry | Source time differs for alerts and buffer rows |
-| `isConditionalCheckFailed` | Recognizes duplicate put exception | Name takes precedence over code via nullish fallback |
-| `writeToDynamo` | Stores original alert conditionally | Runs before push enrichment |
-| `publishToAppSync` | Builds realtime input and calls sender | Skip conditions; millisecond-to-second conversion |
-| `toAwsJsonString` | Serializes payload for AWSJSON | Valid JSON strings preserved; ordinary strings encoded |
-| `sendAlertNotificationToAppsync` | Signs and sends GraphQL HTTP request | Does not check success; catches many errors |
-| `isNgaPushEligible` | Routes supported code/equipment combinations | Full sets/helper not supplied |
-| `getNgaAlertCategory` | Maps normalized code to enum pair | A001 and GEN001 mappings supplied |
-| `getSiteDetailsByDeviceIdForNga` | Resolves space and site display details | Device spaces plus separate site UUID SQL query |
-| `getLatestTemperatureByDeviceId` | Selects matching latest returned sensor payload | Optional enrichment; simplistic unit conversion |
-| `isNgaProPushAlertCode` | Selects per-Pro-user route | Membership list missing |
-| `resolveSiteId` | Uses non-empty top-level site ID | No payload fallback |
-| `resolveRegisteredUsers` | Resolves SQL membership rows | No active preference filtering or explicit event-user override |
-| `getUserPreferencesBySiteId` | Delegates to SQL membership lookup | Misleading historical name |
-| `getSiteUsersBySiteUuid` | Joins site and site_user | Returns ordinary and Pro IDs plus timezone |
-| `getSiteByUuid` | Reads site identity/name/timezone | Present, but not called in shown Pro path |
-| `isUserRegisteredForAlert` | Strict app/site/equipment-error preference check | Present but unused in shown active chain |
-| `resolvePushConfigUserIds` | Maps returned ordinary user IDs | Alternate path differs from active Pro IDs |
-| `getPushWorkingHoursConfig` | Reads one user's window | Key is `userId` |
-| `getLocalDateParts` | Gets local weekday and minute | Timezone errors can propagate |
-| `normalizeDay` | Normalizes day labels/numbers | Numeric Sunday starts at zero |
-| `parseTimeToMinutes` | Parses valid HH:MM | Rejects 24:00 and out-of-range minutes |
-| `isMinuteWithinRange` | Checks normal/overnight range | Inclusive bounds; equal endpoints mean all day |
-| `isWithinWorkingHours` | Combines valid times, local day and range | Invalid times fail open before day validation |
-| `evaluatePushDecisionForUser` | Applies active-config gate | Inactive/missing means hours pass |
-| `shouldSendPushNotificationNow` | Evaluates alternate user-ID list concurrently | Not called by shown main handler; does not throttle or send |
-| `getLastNotificationTimestamp` | Reads latest user history timestamp | No status/site filter |
-| `evaluateThrottle` | Allows first or sufficiently separated history | Strict greater-than; nonpositive elapsed allowed |
-| `recordNotificationForUser` | Writes complete payload and status to history | Conditional on processing-time key, not event ID |
-| `bufferPushNotification` | Writes PENDING history | No scheduling by itself |
-| `processPushNotificationsForUsers` | Runs active sequential per-Pro-user decisions | One uncaught user failure stops later users |
-| `buildNotificationEvent` | Creates the shared transport payload | Not validation; undefined fields can vanish |
-| `sendPushNotification` | Enqueues JSON to SQS | Blank URL skips; computed delay unused |
-
-## 18. Interview explanations and revision
-
-### A clear two-minute explanation
-
-“Our NGA alert processor consumes batches from Kinesis. For each record it decodes and validates the event, stores the alert conditionally in DynamoDB, and attempts a realtime AppSync update. It then checks whether the alert is eligible for mobile push and enriches applicable alerts with site, space and optional water temperature data.
-
-“For the Pro route, it finds site users through a SQL join, uses each Pro user's working-hours configuration, and checks recent notification history. Allowed alerts go to SQS during working hours or into a pending table outside those hours. Recent alerts can be throttled. Other eligible alerts go directly to SQS.
-
-“The delivery worker is a separate service. Storage, realtime publication and push handoff are independent outcomes. In this snapshot, the first-message delay is calculated but not sent to SQS, preference filtering is not called in the producer's active recipient path, and the pending-release worker is not included. Those details matter when explaining or troubleshooting the actual implementation.”
-
-### Interview questions and grounded answers
-
-**1.
-```js
-console.log("Hello, Markdown!");
-```
-
-```js
-console.log("Hello, Markdown!");
-```
-
-```bash
-npm run dev
-```
+| `throttled` | Last buffer row less than 10 min old | No |
+| `sent` | Allowed and within working hours (or config inactive/missing) | SQS message plus `SENT` row |
+| `buffered` | Allowed and outside working hours | `PENDING` row |
 
 ---
 
- Why use both AppSync and push?**  
-They serve different channels. AppSync publishes realtime application events; the push queue hands off a mobile-notification request to another service. Neither replaces the alert history record.
+## 7. Error handling and failure scenarios
 
-**2. Why introduce SQS?**  
-It separates alert processing from delivery work so the producer need not wait for every mobile-provider operation. However, this producer still needs reliable handling when enqueue itself fails; a queue cannot recover a message that was never successfully handed to it.
+| Scenario | What the code does | Record retried? |
+|---|---|---|
+| `kinesis.data` missing, bad JSON, bad base64 | Throws → `batchItemFailures` | ✅ Yes (up to the mapping's retries) |
+| Validation failure (missing field, bad timestamp, null payload) | Throws → `batchItemFailures` | ✅ Yes |
+| DynamoDB put throttled / error (not conditional) | Rethrown → `batchItemFailures` | ✅ Yes |
+| Duplicate alert (conditional check fails) | Logged, **processing continues** | No |
+| AppSync failure | Swallowed (twice) | No |
+| Not push-eligible | Info log | No |
+| A001 enrichment fails (no space, no siteId, space not found, RDS down) | Warn, **push still sent** with whatever fields exist | No |
+| Temperature lookup fails | Warn, push sent without temperature | No |
+| `PUSH_NOTIFICATION_QUEUE_URL` empty | Warn, push skipped | No |
+| SQS send fails | Caught in handler: `Push notification send failed (non-fatal)` | No, **push lost** |
+| GEN001 has no `siteId` or no users | `[]` returned, info log, no push | No |
+| GEN001 RDS user lookup throws | Caught as non-fatal, no push | No, **push lost** |
+| GEN001 error for one user mid-loop | Exception leaves the loop. Remaining users get nothing | No, **partial delivery** |
+| Recording the `SENT` row fails | Warn only. Later throttling may miss it | No |
+| Buffer `PENDING` put fails | Exception → caught as non-fatal | No, **push lost** |
 
-**3. Is this system exactly once?**  
-No. The alert put has composite-key duplicate protection, but downstream publication continues on duplicate input. Stream replay, non-atomic throttling and consumer behavior can produce repeated attempts.
+### Retry and dead-letter behavior
 
-**4. Are preferences checked before sending?**  
-Not in the supplied active producer chain. It resolves SQL Pro memberships. A preference predicate exists but is unused here. Final consumer filtering is unknown until that source is supplied.
+- ✅ Mapping config: `retryAttempts: 3`, `bisectBatchOnError: true`, `reportBatchItemFailures: true`.
+- AWS behavior (not from this code): with partial batch responses, Lambda retries starting at the **lowest failed sequence number**. Records after it in the batch are re-delivered too, even if they already succeeded. After the retries are used up the records are dropped (stream retention is 24 h) unless an on-failure destination exists.
+- ✅ **No on-failure destination is configured** on the `KinesisEventSource`. The function-level `deadLetterQueue` (`iot2-nga-lambda-alert-processor-dlq-<stage>`) is set, but 🤔 by AWS design it applies to asynchronous invocations, so it likely does **not** capture Kinesis failures. ❓ Verify in the AWS console or by a test.
+- ✅ A permanently bad record (for example malformed JSON) is retried 3 times and then dropped. 🤔 With bisect it also causes batch splitting.
 
-**5. What happens outside working hours?**  
-If throttling allows, a PENDING row is written with the full transport payload. No release mechanism is present in these snippets, so next-window delivery cannot be promised.
+### Duplicates and replays: the important weak spot
 
-**6. Does the first notification wait five minutes?**  
-Not because of the shown per-message option: the request field is commented out. A separate queue delay could apply, but its definition is absent.
+✅ A duplicate only skips the DynamoDB put. AppSync publish and push logic still run. Combined with AWS re-delivering earlier records in a retried batch (see above):
 
-**7. What is the difference between deduplication and throttling?**  
-Deduplication recognizes the same logical event. Throttling limits frequency, even for different events. This throttle can suppress a new alert and still allow an old duplicate outside its window.
+- **A001** has no throttle, so a replay can enqueue the same push again. Also, no dedupe on `alertId` before sending to SQS in this repo.
+- **GEN001** is partly protected: a `SENT`/`PENDING` row less than 10 minutes old throttles it. Outside that window, or if the `SENT` write failed, it can repeat.
+- ❓ Whether the push consumer de-duplicates on `eventId` is not in this repo.
 
-**8. Why can a stored alert and its push have different fields?**  
-The handler stores and publishes before enrichment. Later additions are used for push but are not written back to the original alert in this flow.
+### Known gaps in the push path (found while tracing)
 
-**9. What would you improve first?**  
-Clarify the transport contract and preference ownership, fix misleading enqueue outcomes/delay behavior, establish pending release and recovery, then add race-safe throttle/delivery dedupe according to explicit product requirements.
+| # | Finding | Where |
+|---|---|---|
+| 1 | `DelaySeconds` is **commented out** in `sendPushNotification`. The 5-minute "first notification delay" is computed and logged but not applied. The first GEN001 push is sent immediately | `alertService.ts` |
+| 2 | **No user preference is checked** for either code. `isUserRegisteredForAlert` exists but has no callers. Comments in `resolveRegisteredUsers` still describe preference filtering. "Registered" now means "has a `site_user` row with `pro_user_id`" | `alertService.ts` |
+| 3 | A001 has no throttle, no working hours and no user in the message | handler / `sendPushNotification` |
+| 4 | Throttle reads the newest buffer row of **any** status, so a `PENDING` row also throttles | `getLastNotificationTimestamp` |
+| 5 | Throttled GEN001 alerts are dropped for that user, not buffered | `processPushNotificationsForUsers` |
+| 6 | `isGen001` is exact-match while eligibility and pro detection normalize. A code like `"gen001"` would be eligible, take the **A001-style enrichment branch**, and then still go through the per-user flow | handler vs `NgaAlertConfig.ts` |
+| 7 | `payload.alertCode` is trusted only if top-level `alertCode` is `null`/`undefined`. An empty-string top-level code would hide the nested one (`??`) | handler |
+| 8 | `resolvePushConfigUserIds` maps `r.userId`, but the live flow uses `proUserId`. This helper (and `shouldSendPushNotificationNow`) is unused by the live flow | `alertService.ts` |
+| 9 | Sequential processing of up to 100 records with several network calls each, under a 30 s timeout | handler |
 
-**10. How would you debug a missing push?**  
-Follow the correlation chain: input alert → stored row → eligibility/route → SQL recipient → hours/history decision → SQS acceptance or PENDING row → consumer validation/preferences/endpoints → provider response. Do not stop at a success-looking producer log.
+Items 1, 2 and 6 were checked directly in code. 🤔 Items 5 and 9 are my reading of the code and the config.
 
-### One-page mental checklist
+---
 
-| Question | Answer to remember |
+## 8. Security and reliability
+
+### Confirmed
+
+| Area | Evidence |
 |---|---|
-| What starts the flow? | A Kinesis batch, not a direct mobile API request |
-| What happens first? | Decode/validate and conditional alert storage |
-| What happens before enrichment? | Alert write and AppSync attempt |
-| Who receives Pro push requests? | SQL memberships' Pro IDs, absent later consumer filtering |
-| Which time controls hours? | Original event timestamp in site timezone |
-| Which time controls throttling? | Processing time compared to latest user history |
-| What counts as history? | Latest record regardless of SENT/PENDING or site |
-| When is another push allowed? | No usable history, nonpositive elapsed, or elapsed strictly over the window |
-| Is first delay applied? | No per-message delay field is sent |
-| Does buffering schedule work? | No scheduler/worker is shown |
-| Does duplicate storage stop delivery? | No |
-| Does SENT prove delivery? | No |
-| Where does verified code coverage end? | SQS handoff / buffer write |
+| **Service identity** | Lambda uses its own IAM role `AlertProcessorRole`. Policies are scoped per table or queue ARN (e.g. `sqs:SendMessage` on the push queue, `appsync:GraphQL` on one API, `secretsmanager:GetSecretValue` on one secret) |
+| **AppSync auth** | SigV4-signed requests with the Lambda's credentials (`SignatureV4`, service `appsync`) |
+| **Secrets** | RDS credentials are fetched from Secrets Manager (`loadNgaDbSecret`) and cached in memory. Only the secret **id** is in an environment variable |
+| **SQL safety** | All RDS queries use `?` placeholders (`getSiteUsersBySiteUuid`, `getSiteDetailsByDeviceIdForNga`, `getSiteByUuid`) |
+| **Network** | Lambda runs in a VPC, private subnets with egress, with a security group |
+| **Idempotent storage** | Conditional put on `(deviceId, timestampAlertId)` |
+| **Data expiry** | `expiresAt` TTL on alerts and buffer rows |
+| **Input validation** | Required-field checks (Stage 3). Limited |
+| **Ordering** | Partition key `${deviceId}` in the IoT rule |
+| **Partial retries** | `reportBatchItemFailures` |
 
-### Teach-back and practice
+### Not present or not confirmed
 
-Without reopening the flow, answer:
+- ❌ **No end-user authorization** in this flow. It is event-driven, so there is no caller to authorize. Who may receive a push is "any `site_user` with a `pro_user_id`" (GEN001) or "decided downstream" (A001).
+- ❌ **No preference or opt-out check** (see §7).
+- ❌ **No schema validation** beyond required fields. `payload` can be any non-null value.
+- ❌ No idempotency on the push step (see duplicates).
+- ⚠️ **Logging of payloads:** `sendAlertNotificationToAppsync` logs the GraphQL variables (alert payload) and, on error, the whole input. `info` logs are hidden at non-dev stages because the winston logger level is `warn` there, but `console.log`/`console.error` are not filtered. 🤔 Check what the alert payload may contain before logging it in production.
+- ❓ Encryption settings (KMS keys, SQS/Kinesis encryption) are not defined in the stack files I read.
+- ❓ Who authenticates the **devices** on MQTT (IoT policies/certificates) is outside this repo.
+- 🤔 The role also grants `dynamodb:Scan` on the preferences table, which the current code no longer uses. That is more permission than the flow needs.
 
-1. Explain the three outputs—storage, AppSync and push—to a new engineer.
-2. Why can Site B's notification be suppressed by Site A's recent alert?
-3. What happens at exactly 600,000 ms since the latest history row?
-4. Why can a Friday overnight schedule fail on Saturday morning?
-5. What happens when the second of three recipients has an SQS failure?
-6. Which log messages could claim success without proving the underlying operation?
-7. How would you avoid replaying already successful recipients while recovering a failed enqueue?
-8. What evidence would you need to assert that a phone actually displayed the notification?
+---
 
-For each answer, identify the trigger, decision, side effect and failure boundary. If you cannot explain one, revisit only its linked section rather than rereading the whole document.
+## 9. Observability and testing
 
-### Review schedule
+### Logs
 
-| When | Exact practice |
+- Mixed use of `console.log/warn/error` and a winston `logger` (JSON, level `info` in `dev`, `dev-integration`, `test`; `warn` elsewhere).
+- Key messages: `Received N Kinesis record(s)`, `Validated alert event`, `Stored to DynamoDB`, `Duplicate event, skipping put`, `AppSync publish failed (non-fatal)`, `Alert not push-eligible…`, `Site/space enrichment failed…`, `Temperature enrichment failed…`, `No registered users for alert…`, `Push notification send failed (non-fatal)`, `Failed processing record:`.
+- ⚠️ Per-user results from `processPushNotificationsForUsers` (sent, buffered, throttled) are **returned but not logged** by the handler, except the empty case. So a throttled or buffered alert leaves no log line from the handler.
+
+### Metrics, traces, alarms
+
+✅ None defined in the stack files I read. No custom metrics, no X-Ray setting, no CloudWatch alarm on `batchItemFailures`, iterator age, or DLQ depth. ❓ They may exist in another repo or account.
+
+### Tests
+
+I ran Jest on the three related files: **63 passed, 18 failed**.
+
+| Test file | Covers | State |
+|---|---|---|
+| `test/iot-alert-processor.test.ts` | Validation, DynamoDB write, duplicates, AppSync non-fatal, GEN001 buffer/send/unsupported equipment, batching | 2 GEN001 tests fail |
+| `test/NgaAlertConfig.test.ts` | GEN001 equipment matching (case-insensitive) | Pass |
+| `test/alertService.test.ts` | Working hours, throttle, SQS delay, per-user flow | 16 fail |
+
+🤔 The failures look stale rather than a runtime bug. The tests still mock a DynamoDB preference scan and expect `DelaySeconds`. The code now reads users from RDS and has `DelaySeconds` commented out. I did not debug each failing test.
+
+**Gaps:**
+
+- ✅ **No A001 test** exists in `test/`.
+- No test for the A001 enrichment branch, temperature conversion, or `getSiteDetailsByDeviceIdForNga` through the handler.
+- No test for a duplicate alert followed by a repeated push.
+- No test for the exact-match `isGen001` vs normalized code mismatch.
+- No test that proves what happens when a user fails mid-loop.
+
+**Useful test cases to add:** A001 happy path with a known SQS body; A001 missing `space`; A001 temperature failure; GEN001 with two users where the first throws; GEN001 throttled second alert within 10 min; duplicate record replay; `"gen001"` lowercase.
+
+---
+
+## 10. Important design decisions and trade-offs
+
+| Decision | Likely benefit | Trade-off or risk | Basis |
+|---|---|---|---|
+| Kinesis between IoT Core and Lambda | Absorbs bursts, 24 h replay window, ordered per device | Shard-level head-of-line blocking: one poison record can stall a shard until retries end | 🤔 inference |
+| Partition key `${deviceId}` | Per-device ordering | A very chatty device can make a hot shard | ✅ config, 🤔 reason |
+| Partial batch response + bisect | Only bad records retried | Re-delivery of earlier records can cause repeat pushes (side effects not idempotent) | ✅ config |
+| Conditional put in DynamoDB | Cheap idempotent store | Does not protect the later steps | ✅ code |
+| AppSync and push are non-fatal | An outage in a "nice to have" path doesn't block the store | Silent loss of pushes. No retry or DLQ for push | ✅ code. Intent 🤔 |
+| Store and publish before enrichment | Fast, store always happens | Stored alert lacks category and `spaceId` | ✅ order. Intent ❓ |
+| GEN001 per-user flow vs A001 direct | Per-recipient control for user-facing critical alerts | Two code paths, inconsistent behavior (no throttle, no user for A001) | ✅ code. Intent 🤔 |
+| Users from RDS `site_user` instead of preferences table | Single source of truth for site membership | Preference filtering was lost (see git history below) | ✅ (git) |
+| Working-hours + buffer in DynamoDB | Simple, serverless | Delivery of buffered items is outside the repo. Nothing here guarantees it | ✅ code |
+| Throttle via last buffer row | No extra table | Counts `PENDING` rows too. Drops, rather than defers, throttled alerts | ✅ code |
+| Time zone from the site (first user's row) | Windows in site-local time | Falls back to UTC if missing. Wrong zone gives a wrong window | ✅ code |
+
+**Git history (confirmed):** commit `74fe48d` (IQ-16433 #95) filtered users by preferences. Commit `a5ace80` (IQ-16433 #100) replaced that with the RDS lookup, and the preference filter was dropped. Commits `78dac44` and `8782d43` already sent A001 directly.
+
+**Alternatives an interviewer may raise:** SQS in front of the Lambda for push retries; a dedupe key (`eventId`) in the push step; Step Functions or EventBridge Scheduler for buffered delivery; an on-failure destination for the Kinesis mapping; schema validation (for example Zod or JSON Schema); a CloudWatch alarm on iterator age.
+
+---
+
+## 11. Code map
+
+| File path | Function / class / config | Responsibility in this flow |
+|---|---|---|
+| `lambda/iot2-nga-iot-alert-processor.ts` | `handler` | Loop over records, orchestrate store, publish, push |
+| `lambda/iot2-nga-iot-alert-processor.ts` | `validateAlertEvent` | Required-field validation |
+| `lib/shared/utils/alertService.ts` | `decodeKinesisJson` | Base64 → JSON |
+| `lib/shared/utils/alertService.ts` | `writeToDynamo`, `buildTimestampAlertId`, `computeExpiresAt`, `isConditionalCheckFailed` | Idempotent store, key format, TTL |
+| `lib/shared/utils/alertService.ts` | `publishToAppSync`, `toAwsJsonString` | Build AppSync input (seconds timestamp, JSON payload) |
+| `lib/shared/utils/alertService.ts` | `buildNotificationEvent` | Single definition of the SQS message shape |
+| `lib/shared/utils/alertService.ts` | `sendPushNotification` | Send to SQS (`DelaySeconds` line commented out) |
+| `lib/shared/utils/alertService.ts` | `processPushNotificationsForUsers` | GEN001 per-user orchestration |
+| `lib/shared/utils/alertService.ts` | `resolveRegisteredUsers`, `getUserPreferencesBySiteId` | Users via RDS |
+| `lib/shared/utils/alertService.ts` | `evaluatePushDecisionForUser`, `getPushWorkingHoursConfig`, `isWithinWorkingHours` | Working-hours decision |
+| `lib/shared/utils/alertService.ts` | `evaluateThrottle`, `getLastNotificationTimestamp` | 10-minute throttle |
+| `lib/shared/utils/alertService.ts` | `recordNotificationForUser`, `bufferPushNotification` | Write `SENT` / `PENDING` rows |
+| `lib/shared/utils/alertService.ts` | `isUserRegisteredForAlert`, `resolvePushConfigUserIds`, `shouldSendPushNotificationNow` | **Unused** by the live flow |
+| `lib/shared/utils/NgaAlertConfig.ts` | `NGA_PUSH_ALERT_CODES`, `NGA_PRO_PUSH_ALERT_CODES`, `NGA_GEN001_EQUIPMENT_TYPES` | Config lists |
+| `lib/shared/utils/NgaAlertConfig.ts` | `isNgaPushEligible`, `isNgaProPushAlertCode`, `getNgaAlertCategory` | Eligibility, flow choice, category |
+| `lib/shared/utils/Constant.ts` | `AlertCategory`, `AlertSubCategory` | Category enums |
+| `services/orionShadowStateService.ts` | `getSiteDetailsByDeviceIdForNga` | Space UUID and site details for A001 |
+| `services/orionShadowStateService.ts` | `getLatestTemperatureByDeviceId` | Latest water temperature |
+| `services/ngaDbService.ts` | `getSiteUsersBySiteUuid`, `connectToNgaDatabase`, `loadNgaDbSecret` | RDS users, pool, credentials |
+| `appSync/sendCurrentStatetoAppSync.ts` | `sendAlertNotificationToAppsync` | SigV4 GraphQL call (swallows errors) |
+| `lib/alert-mgmt-lambda-stack.ts` | `AlertProcessorFn`, `KinesisEventSource`, `AlertProcessorRole` | Runtime, env vars, IAM, retry settings |
+| `lib/alert-mgmt-iot-rules-stack.ts` | `EquipmentAlertsRule`, `SystemAlertsRule` | MQTT → Kinesis |
+| `lib/alert-mgmt-kinesis-stack.ts` | `AlertKinesisStream` | Stream, 24 h retention |
+| `config/dev.json` (and other stage files) | `iot.*TopicFilter`, `dynamo.*`, `lambda.*` | Topics, table and function names |
+| `test/iot-alert-processor.test.ts`, `test/NgaAlertConfig.test.ts`, `test/alertService.test.ts` | Jest tests | Coverage (see §9) |
+
+**Environment variables used:** `ALERTS_TABLE_NAME`, `APPSYNC_URL`, `AWS_REGION`, `PUSH_NOTIFICATION_QUEUE_URL`, `FLUIDRA_DATABASE_SECRET`, `DEVICE_CURRENT_STATE_TABLE_NAME`, `TELEMETRY_DATA_TABLE_NAME`, `PUSH_WORKING_HOURS_CONFIG_TABLE_NAME`, `PUSH_NOTIFICATION_BUFFER_TABLE_NAME`, `TTL_DAYS` (default 14), `PUSH_FIRST_NOTIFICATION_DELAY_SECONDS` (default 300), `PUSH_THROTTLE_WINDOW_MS` (default 600000), `STAGE`.
+
+---
+
+## 12. Interview questions and answers
+
+> ⚠️ Where an answer needs personal experience or facts outside this repo, I flag it. Do not claim any of that without checking.
+
+### Q1. Walk me through this flow.
+
+**Say aloud:** "Devices publish alerts over MQTT. An IoT rule writes them to Kinesis, partitioned by device ID. A Lambda reads batches of up to 100. For each record it validates, does a conditional put into DynamoDB, publishes to AppSync, and then decides about push. Only `A001` and `GEN001` (for seven equipment types) can push. `A001` is enriched and sent straight to an SQS queue. `GEN001` goes through a per-user flow with working hours, a 10-minute throttle and a buffer table. The Lambda returns `batchItemFailures` so only bad records are retried."
+
+**Follow-ups:** Why Kinesis? What is in a record? What does `reportBatchItemFailures` do?
+**Mention:** order of steps, non-fatal AppSync/push, partition key.
+
+### Q2. What did you personally build or change?
+
+**Say aloud:** "[add your exact contribution]."
+⚠️ I cannot know this. Git history shows commits `78dac44`, `8782d43`, `74fe48d`, `a5ace80` touched these files. Check `git log --author` to see which ones are yours before you claim them.
+
+### Q3. How do you handle duplicates?
+
+**Say aloud:** "The DynamoDB write is conditional on device ID plus timestamp-and-alert-ID, so a duplicate is detected and skipped. But I should be honest that the duplicate only skips the write. AppSync and push still run. GEN001 is partly protected by the 10-minute throttle. A001 has no throttle, so a replay could send a second push unless the consumer de-duplicates on `eventId`."
+
+**Follow-ups:** How would you fix it? (Skip push on duplicate, or a conditional write on a push-sent marker.)
+⚠️ Whether the consumer de-duplicates is unknown from this repo.
+
+### Q4. Why do AppSync and push failures not fail the record?
+
+**Say aloud:** "The alert record is the source of truth. If AppSync or SQS has an issue, failing the whole record would retry the DynamoDB write and block the shard. The cost is that a push can be silently lost, because there is no retry or DLQ for it."
+**Marked 🤔:** the intent is inferred. No comment states it.
+**Follow-up:** How would you make push reliable? (SQS/outbox, retry, alarm.)
+
+### Q5. Explain the difference between A001 and GEN001.
+
+**Say aloud:** "Both are push-eligible. `A001` is a site-activity alert. The Lambda looks up the space UUID from the device-state table, site name and address from RDS, and the latest water temperature from telemetry, then sends one message with no user ID. `GEN001` is a critical equipment alert, only for seven equipment types. It skips those lookups, uses empty space fields, finds users from RDS, and per user applies working hours and throttling before sending or buffering."
+
+### Q6. How does the GEN001 throttle and working-hours logic work?
+
+**Say aloud:** "For each user I read their working-hours config. If inactive or missing, they are always in hours. Otherwise I convert the alert time to the site's time zone and check the day and the start/end window, including overnight windows. Then I check the user's newest buffer row. If it is under 10 minutes old, I skip. Otherwise inside hours I enqueue and write a `SENT` row, outside hours I write a `PENDING` row."
+**Mention:** time zone comes from the site (first user's row), UTC fallback; the throttle reads rows of any status.
+
+### Q7. What are the biggest weaknesses you see?
+
+**Say aloud:** "Four things. The first-notification delay is computed but `DelaySeconds` is commented out. No user preferences are checked, so a user who turned notifications off can still get a push. A001 has no throttle and no recipient. And Kinesis failures have no on-failure destination, so after three retries bad records are dropped."
+**Mention:** these are ✅ confirmed from code. The preference point is from comments that still describe a filter that was removed in `a5ace80`.
+
+### Q8. What happens if the Lambda times out?
+
+**Say aloud:** "Timeout is 30 seconds, and records are processed one at a time. If the invocation times out, the whole batch is treated as failed and retried, bisecting the batch. Because earlier records already stored and may have pushed, replays can repeat side effects."
+**Marked 🤔:** timeout behavior is AWS-defined, not code. I did not measure typical durations.
+
+### Q9. How is it secured?
+
+**Say aloud:** "Least-privilege IAM role scoped to specific tables, queue, AppSync API and secret. AppSync calls use SigV4. DB credentials come from Secrets Manager, not code. SQL uses parameter placeholders. The Lambda sits in a VPC. There is no end-user auth because it is event-driven."
+**Be careful:** don't claim encryption at rest or device authentication. ❓ Not in this repo.
+
+### Q10. How would it scale?
+
+**Say aloud:** "Kinesis on-demand scales shards. Each shard is processed by one Lambda invocation at a time (the mapping does not set a parallelization factor), so throughput per shard is limited by sequential processing. RDS connections are pooled with a limit of 10 per Lambda instance, which could pressure RDS at high concurrency."
+**Marked 🤔:** the shard behavior is AWS default. The 10-connection limit is ✅ in `ngaDbService.ts`.
+
+### Q11. How would you test it?
+
+**Say aloud:** "Unit tests with mocked AWS SDK clients, as in `iot-alert-processor.test.ts`. I would add A001 tests, duplicate-replay tests, and a multi-user GEN001 test. Today 18 tests fail because they still mock the old preferences scan and expect `DelaySeconds`, so I would fix those first."
+
+### Q12. Why is the stored alert missing category and spaceId?
+
+**Say aloud:** "The handler writes to DynamoDB and AppSync before enrichment, so the stored record is the raw device data. Enrichment values go only into the push message."
+**Follow-up:** Is that intentional? ❓ Unknown. Do not claim it was.
+
+### Q13. What would you change first?
+
+**Say aloud:** "I would fix the first-notification delay, restore a preference filter using the right field per category, skip push on duplicates, make push delivery retryable with an alarm, and add an on-failure destination to the Kinesis mapping."
+**Marked 🤔:** these are recommendations, not existing behavior.
+
+---
+
+## 13. Quick revision sheet
+
+### The flow in 8 steps
+
+1. Device MQTT alert → IoT rule → Kinesis (key = `deviceId`).
+2. Lambda gets up to 100 records and processes them one by one.
+3. Decode base64 JSON, validate required fields (fail → retry).
+4. Conditional `PutItem` to `iot2_alerts` (duplicate → skip put, keep going).
+5. `postAlertEvent` to AppSync (errors swallowed).
+6. `isNgaPushEligible`: `A001`, or `GEN001` with one of 7 equipment types.
+7. A001: enrich and send to SQS. GEN001: per-user (RDS users → working hours → throttle → send or buffer).
+8. Return `batchItemFailures` (only validation or DynamoDB write failures).
+
+### Components
+
+| Component | One-line job |
 |---|---|
-| After 10 minutes | Redraw the three-output architecture and explain store versus enqueue versus delivery |
-| 1 day | Trace one direct-route and one Pro-route alert from memory |
-| 3 days | Solve exact-boundary throttle, overnight-hours and duplicate replay scenarios |
-| 7 days | Diagnose missing push with the troubleshooting chain; explain the five misleading success/comment cases |
-| 14 days | Design per-recipient recovery and discuss throttle scope tradeoffs |
-| 30 days | Give the two-minute explanation, then answer the ten interview questions without notes |
-| 90 days | Compare against current code, especially consumer contract, delay field, preferences and pending release |
+| IoT rule | MQTT → Kinesis |
+| Kinesis | Ordered buffer, 24 h |
+| Lambda | Orchestrator |
+| `iot2_alerts` | Alert history, 14-day TTL |
+| AppSync | Live updates |
+| `NgaAlertConfig.ts` | Who may push, category |
+| RDS | Users, site name/address, time zone |
+| Buffer table | `PENDING` and `SENT` rows, throttle source |
+| SQS push queue | Hand-off to consumer |
 
-No understanding score is assigned without evaluating your answers. A useful target is being able to explain an unfamiliar failure scenario and identify what evidence is missing.
+### Key data and state
 
-## 19. What completes the consumer documentation
+- Sort key: `TS#<13-digit ms>#ALERT#<alertId>`
+- Buffer row status: `PENDING` (outside hours) or `SENT` (enqueued)
+- GEN001 outcome: `sent` / `buffered` / `throttled`
+- A001 SQS message has **no `userId`**. GEN001 has `userId = proUserId`.
+- DynamoDB timestamp in ms. AppSync and SQS in seconds.
 
-The supplied producer coverage is usable now. To finish the actual end-to-end delivery guide, the missing current source needs to establish:
+### Top failure cases and protections
 
-| Needed source | Questions it resolves |
+| Failure | Result |
 |---|---|
-| Push SQS Lambda handler | Required fields, empty GEN001 handling, per-message error classification |
-| Push queue/event-source infrastructure | Queue-level delay, visibility timeout, retries, partial failures and DLQ |
-| Recipient-selection helpers | Explicit userId priority, direct-route recipient discovery, Pro/customer distinction |
-| Preference lookup/evaluation helpers | App, site and category checks; absent-preference defaults |
-| Registration/endpoint helpers | Token-to-user mapping, platform/app selection, stale/disabled endpoint cleanup |
-| Notification templates/payload builders | Title/body localization, nested parameters, deep links, FCM/APNs formatting |
-| SNS/provider sender | Publish request, success checks, partial recipient failure and retry behavior |
-| Pending-buffer release worker and trigger | When PENDING is read, claimed, enqueued and marked complete; expired/recovered alert policy |
-| Alert constants/enums | Full eligible codes/equipment, Pro code set and serialized category values |
-| Upstream IoT rule | Exact MQTT-to-Kinesis topic/event contract and trusted identity fields |
-| AppSync schema/subscription resolvers | Audience filters, authorization and consumer field contracts |
+| Bad JSON, missing field, DynamoDB error | Retried (3×, bisect), then dropped. No DLQ |
+| AppSync or SQS error | Logged only. Push lost |
+| Duplicate alert | Put skipped, push may repeat |
+| Enrichment failure (A001) | Push still sent with partial data |
+| GEN001, no users | No push |
 
-A complete delivery guide should also explain whether pending alerts are revalidated for current site membership, preferences, recovered equipment state and current working hours. None of those behaviors should be inferred just because a stored payload is available.
+### Five facts to remember
 
-## 20. Evidence and service references
+1. A001 is direct (no user, no throttle). GEN001 is per-user (working hours, 10-min throttle, buffer).
+2. `isGen001` is an exact string match. Eligibility normalizes case.
+3. `DelaySeconds` is commented out, so no 5-minute delay is applied.
+4. No user notification preferences are checked anywhere in the live flow.
+5. Only validation and DynamoDB write failures are retried. Push and AppSync failures are not.
 
-### Code evidence
+### Active-recall quiz
 
-This document is grounded in the pasted `AlertMgmtLambdaStack`, NGA handler, validation/storage/AppSync helpers, enrichment functions, SQL membership lookup, working-hours/throttle/buffer helpers and notification builder/sender. Function names in the reference table are the source anchors. File/line links are not fabricated because full current files were not attached to this request.
+1. Which two alert codes can push, and which one needs an equipment type?
+2. What condition makes a duplicate alert skip the DynamoDB write?
+3. What does the Lambda return so Kinesis retries only some records?
+4. How long is the throttle window, and which table does it read?
+5. Does an A001 message contain a `userId`?
+6. What happens to a throttled GEN001 alert?
+7. Name two things the handler does *before* enrichment that therefore don't contain enriched fields.
+8. Is there a failure destination on the Kinesis mapping?
 
-The user-provided stack references other handlers, but their implementation was not supplied. Repeated snippets were consolidated. Comments were compared with executed statements; mismatches are called out throughout.
+#### Check your answers
 
-### AWS references checked for runtime semantics
+1. `A001` and `GEN001`. GEN001 needs one of `vsPump`, `sanitizer`, `sanitizerGen2`, `heatPump`, `orpSensor`, `phSensor`, `gasHeater`.
+2. `attribute_not_exists(deviceId) AND attribute_not_exists(timestampAlertId)` fails, raising `ConditionalCheckFailedException`.
+3. `{ batchItemFailures: [{ itemIdentifier }] }`.
+4. 10 minutes (`PUSH_THROTTLE_WINDOW_MS`). It reads the user's newest row in `iot2_push_notification_buffer`.
+5. No, unless the event itself has a top-level `userId`.
+6. It is skipped for that user. Nothing is sent, buffered or written.
+7. The DynamoDB write and the AppSync publish.
+8. No. Only the function-level `deadLetterQueue`, which likely does not apply to Kinesis.
 
-- [Kinesis partial batch failure reporting](https://docs.aws.amazon.com/lambda/latest/dg/services-kinesis-batchfailurereporting.html): sequence-number checkpoints, successful-record replay possibility and bisection interaction.
-- [Kinesis discarded-record destinations](https://docs.aws.amazon.com/lambda/latest/dg/kinesis-on-failure-destination.html): event-source mapping failure destination.
-- [Lambda asynchronous destinations and dead-letter queues](https://docs.aws.amazon.com/lambda/latest/dg/invocation-async-retain-records.html): function-level asynchronous failure mechanisms.
-- [SQS message timers](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-message-timers.html): per-message timer versus queue delay; maximum 15 minutes and FIFO limitations.
+### 30-second interview summary
 
-### Validation and limits
+"IoT alerts flow through an IoT rule into Kinesis, keyed by device. One Lambda validates each record, stores it idempotently in DynamoDB, publishes it to AppSync, and then handles push for two codes. A001 is enriched with site, space and temperature and sent to an SQS push queue. GEN001 resolves site users from RDS, applies working hours and a 10-minute throttle, then sends or buffers per user. The Lambda uses partial batch responses, and push failures are non-fatal. I know the gaps: the delay isn't applied, preferences aren't checked, and replays can repeat pushes."
 
-This is a static documentation review, not a live deployment test. No AWS resource, SQL row, source repository or notification endpoint was changed. No application test suite was executed. Examples use fictional identifiers. Diagrams describe source behavior or are explicitly marked as missing-component checklists. Markdown structure, internal links and JSON examples were checked; Mermaid diagrams are provided as editable source and were not browser-rendered as part of validation.
+---
 
-Use this guide to avoid repeated code tracing, but treat it as a snapshot. When the code changes, update the contract tables and branch/failure descriptions before relying on it for production decisions.
+## 14. Accuracy and open questions
+
+| # | Open item | Where to confirm |
+|---|---|---|
+| 1 | Business meaning of `A001` and `GEN001` ("VSP disconnect" is only from code comments) | Product or alert catalog documentation |
+| 2 | Exact device message schema and what each `+` in `alert/nga/+/equipment/+/+` means | Device/firmware repo, IoT topic docs |
+| 3 | Who consumes `iot2-push-notifications-queue`, how it picks recipients for A001 (no `userId`), and whether it dedupes on `eventId` | Push-notifications-api repo |
+| 4 | Who delivers `PENDING` buffer rows and what status they get | Repo that owns `iot2_push_notification_buffer` |
+| 5 | Whether the function-level DLQ ever receives Kinesis failures | AWS console, or a test with a poison record |
+| 6 | CloudWatch alarms, dashboards, X-Ray | Monitoring repo or AWS account |
+| 7 | Encryption settings (KMS, SQS/Kinesis SSE), device authentication | Infra repos, AWS console |
+| 8 | Table key schemas for `iot2_alerts` and the buffer table (imported, not defined here) | Table owner's stack. I inferred keys from the code |
+| 9 | Whether skipping the preference filter in commit `a5ace80` was intentional | Ticket IQ-16433 and the team |
+| 10 | Why `DelaySeconds` was commented out | Ticket history, author |
+| 11 | Config for stages other than `dev` (I read `config/dev.json` only) | `config/*.json` per stage |
+| 12 | Cause of the 18 failing tests (inferred as stale mocks, not debugged) | Run Jest with full output |
+| 13 | Real payload sizes and typical Lambda duration (relevant to the 30 s timeout) | CloudWatch Logs Insights |
