@@ -153,8 +153,8 @@ One table, **partition key `id`, sort key `key`**. Three kinds of items share it
 ```mermaid
 erDiagram
     DEVICE_ITEM {
-        string id PK "deviceId"
-        string key SK "internalKey"
+        string id PK "partition key: deviceId"
+        string key "sort key: internalKey"
         string device_type
         string env
         string region
@@ -175,13 +175,13 @@ erDiagram
         string updated_at
     }
     INTERNAL_KEY_ITEM {
-        string id PK "internalKey"
-        string key SK "deviceId"
+        string id PK "partition key: internalKey"
+        string key "sort key: deviceId"
         string created_at
     }
     IP_LIST_ITEM {
-        string id PK "deviceType"
-        string key SK "literal: ip_list"
+        string id PK "partition key: deviceType"
+        string key "sort key: literal ip_list"
         list ip_addr_list "allowed IPs"
     }
 ```
